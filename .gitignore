@@ -1,0 +1,30 @@
+# ROS 2 / colcon 构建产物
+build/
+install/
+log/
+
+# Python 缓存
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# 数据集与运行产物：官方 bag / 转换后 bag / 地图归档不入库
+bags/
+maps/
+*.bag
+*.db3
+*.pcd
+*.html
+
+# 回放结果默认不入库，只保留少量示例预览
+results/*
+!results/door_02_cloud.png
+!results/door_02_trajectory.png
+!results/door_02_metrics.json
+!results/door_02_position_errors.csv
+
+# 编辑器 / 系统文件
+.vscode/
+.idea/
+.DS_Store
+*.swp

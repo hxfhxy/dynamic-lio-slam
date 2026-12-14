@@ -1,0 +1,8 @@
+# save_map: a NEW snapshot directory; empty selects archive/snapshots/map_<id>.
+# load_map: snapshot directory, or a standalone .pcd (uses configured map_frame).
+string path
+---
+bool success
+string message
+uint64 points
+uint64 keyframes

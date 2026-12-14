@@ -1,0 +1,28 @@
+<?xml version="1.0"?>
+<?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
+<package format="3">
+  <name>my_m2dgr_bringup</name>
+  <version>0.1.0</version>
+  <description>Standalone M2DGR real-vehicle LiDAR-IMU SLAM, dynamic filtering, 3D mapping, and TUM ATE evaluation bringup.</description>
+  <maintainer email="hzy@example.com">hzy</maintainer>
+  <license>MIT</license>
+
+  <buildtool_depend>ament_cmake</buildtool_depend>
+
+  <exec_depend>launch</exec_depend>
+  <exec_depend>launch_ros</exec_depend>
+  <exec_depend>tf2_ros</exec_depend>
+  <exec_depend>rviz2</exec_depend>
+  <exec_depend>rclpy</exec_depend>
+  <exec_depend>geometry_msgs</exec_depend>
+  <exec_depend>nav_msgs</exec_depend>
+  <exec_depend>sensor_msgs</exec_depend>
+  <exec_depend>my_nav2_interfaces</exec_depend>
+  <exec_depend>my_nav2_frontend</exec_depend>
+  <exec_depend>my_nav2_mapping</exec_depend>
+  <exec_depend>my_nav2_costmap</exec_depend>
+
+  <export>
+    <build_type>ament_cmake</build_type>
+  </export>
+</package>

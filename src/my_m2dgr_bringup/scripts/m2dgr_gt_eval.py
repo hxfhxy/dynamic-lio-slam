@@ -1,0 +1,256 @@
+#!/usr/bin/env python3
+"""Live TUM Ground-Truth publisher, SE(3) Umeyama ATE evaluator, and TUM trajectory exporter for M2DGR."""
+
+import bisect
+import math
+from pathlib import Path
+
+import numpy as np
+import rclpy
+from geometry_msgs.msg import PoseStamped
+from nav_msgs.msg import Odometry, Path as NavPath
+from rclpy.node import Node
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+
+
+def quat_to_rot(qx: float, qy: float, qz: float, qw: float) -> np.ndarray:
+    n = math.sqrt(qx * qx + qy * qy + qz * qz + qw * qw)
+    if n < 1e-12:
+        return np.eye(3)
+    x, y, z, w = qx / n, qy / n, qz / n, qw / n
+    return np.array([
+        [1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - z * w), 2.0 * (x * z + y * w)],
+        [2.0 * (x * y + z * w), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z - x * w)],
+        [2.0 * (x * z - y * w), 2.0 * (y * z + x * w), 1.0 - 2.0 * (x * x + y * y)],
+    ], dtype=np.float64)
+
+
+def fit_se3(est: np.ndarray, gt: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Rigid estimate-to-reference transform, with fixed metric scale."""
+    mu_e = est.mean(axis=0)
+    mu_g = gt.mean(axis=0)
+    e0 = est - mu_e
+    g0 = gt - mu_g
+    cov = (g0.T @ e0) / float(len(est))
+    u, _, vt = np.linalg.svd(cov)
+    d = np.eye(3)
+    if np.linalg.det(u @ vt) < 0.0:
+        d[2, 2] = -1.0
+    rot = u @ d @ vt
+    trans = mu_g - rot @ mu_e
+    return rot, trans
+
+
+def umeyama_se3_ate(est: np.ndarray, gt: np.ndarray) -> tuple[float, float, float]:
+    """Compute SE(3)-aligned 3D ATE RMSE, 2D XY ATE RMSE, and max 3D error."""
+    if len(est) < 3:
+        return 0.0, 0.0, 0.0
+    rot, trans = fit_se3(est, gt)
+    aligned = (rot @ est.T).T + trans
+    diff = aligned - gt
+    err3 = np.linalg.norm(diff, axis=1)
+    err2 = np.linalg.norm(diff[:, :2], axis=1)
+    return float(np.sqrt(np.mean(err3 ** 2))), float(np.sqrt(np.mean(err2 ** 2))), float(np.max(err3))
+
+
+def load_tum_gt(path: Path) -> tuple[list[float], np.ndarray, np.ndarray]:
+    stamps: list[float] = []
+    positions: list[list[float]] = []
+    quats: list[list[float]] = []
+    with path.open('r', encoding='utf-8') as f:
+        for line in f:
+            s = line.strip()
+            if not s or s.startswith('#'):
+                continue
+            parts = s.replace(',', ' ').split()
+            if len(parts) < 8:
+                continue
+            try:
+                t = float(parts[0])
+                tx, ty, tz = float(parts[1]), float(parts[2]), float(parts[3])
+                qx, qy, qz, qw = float(parts[4]), float(parts[5]), float(parts[6]), float(parts[7])
+            except ValueError:
+                continue
+            stamps.append(t)
+            positions.append([tx, ty, tz])
+            quats.append([qx, qy, qz, qw])
+    if not stamps:
+        return [], np.zeros((0, 3)), np.zeros((0, 4))
+    return stamps, np.asarray(positions, dtype=np.float64), np.asarray(quats, dtype=np.float64)
+
+
+class M2DGRGroundTruthEvaluator(Node):
+    def __init__(self):
+        super().__init__('m2dgr_gt_eval')
+        self.gt_file = self.declare_parameter('gt_file', '').value
+        self.output_traj = self.declare_parameter('output_traj', '').value
+        odom_topic = self.declare_parameter('odom_topic', '/odom').value
+        self.max_sync_diff = float(self.declare_parameter('max_sync_diff', 0.05).value)
+        self.leica_offset = None
+
+        self.gt_stamps: list[float] = []
+        self.gt_pos = np.zeros((0, 3))
+        self.gt_local_pos = np.zeros((0, 3))
+        self.est_records: list[tuple[float, float, float, float, float, float, float, float]] = []
+        self.matched_est: list[np.ndarray] = []
+        self.matched_gt: list[np.ndarray] = []
+        self.path_length = 0.0
+        self._last_est_pos = None
+
+        path_qos = QoSProfile(
+            depth=1,
+            durability=DurabilityPolicy.TRANSIENT_LOCAL,
+            reliability=ReliabilityPolicy.RELIABLE,
+        )
+        self.gt_path_pub = self.create_publisher(NavPath, '/m2dgr/gt_path', path_qos)
+
+        if self.gt_file:
+            p = Path(self.gt_file).expanduser().resolve()
+            if p.is_file():
+                self.gt_stamps, self.gt_pos, gt_quats = load_tum_gt(p)
+                if self.gt_stamps:
+                    r0 = quat_to_rot(*gt_quats[0])
+                    p0 = self.gt_pos[0]
+                    self.gt_local_pos = (r0.T @ (self.gt_pos - p0).T).T
+                    if p.stem.startswith(('door_', 'hall_', 'lift_')) and not np.any(gt_quats):
+                        # 官方标定的棱镜在雷达系的位置，加上本工程 base -> IMU -> 雷达平移。
+                        self.leica_offset = np.array([0.27255, -0.00053, 0.72 + 0.17954]) + np.array(
+                            [-0.21374, 0.00146, 0.68356])
+                        self.get_logger().info('Leica position-only GT: evaluating prism positions')
+                    else:
+                        self._publish_gt_path()
+                    self.get_logger().info(
+                        f'Loaded M2DGR TUM GT ({len(self.gt_stamps)} poses) from {p}')
+                else:
+                    self.get_logger().warn(f'GT file {p} had no valid TUM rows')
+            else:
+                self.get_logger().warn(f'GT file not found: {p}')
+
+        self.odom_sub = self.create_subscription(Odometry, odom_topic, self._on_odom, 50)
+        self.timer = self.create_timer(3.0, self._report_and_flush)
+
+    def _publish_gt_path(self):
+        if len(self.gt_local_pos) == 0:
+            return
+        positions = self.gt_local_pos
+        if self.leica_offset is not None:
+            # Leica 没有初始朝向。等到轨迹有足够的横向运动再将真值变换到 odom。
+            if len(self.matched_est) < 5:
+                return
+            est = np.asarray(self.matched_est)
+            if np.linalg.svd(est - est.mean(axis=0), compute_uv=False)[1] < 0.5:
+                return
+            rot, trans = fit_se3(est, np.asarray(self.matched_gt))
+            positions = (positions - trans) @ rot
+        msg = NavPath()
+        msg.header.frame_id = 'odom'
+        msg.header.stamp = self.get_clock().now().to_msg()
+        stride = max(1, len(self.gt_local_pos) // 2000)
+        for idx in range(0, len(self.gt_local_pos), stride):
+            ps = PoseStamped()
+            ps.header = msg.header
+            ps.pose.position.x = float(positions[idx, 0])
+            ps.pose.position.y = float(positions[idx, 1])
+            ps.pose.position.z = float(positions[idx, 2])
+            ps.pose.orientation.w = 1.0
+            msg.poses.append(ps)
+        self.gt_path_pub.publish(msg)
+
+    def _on_odom(self, msg: Odometry):
+        t = float(msg.header.stamp.sec) + float(msg.header.stamp.nanosec) * 1e-9
+        p = msg.pose.pose.position
+        q = msg.pose.pose.orientation
+        self.est_records.append((t, p.x, p.y, p.z, q.x, q.y, q.z, q.w))
+
+        pos = np.array([p.x, p.y, p.z], dtype=np.float64)
+        if self._last_est_pos is not None:
+            self.path_length += float(np.linalg.norm(pos - self._last_est_pos))
+        self._last_est_pos = pos
+
+        if self.gt_stamps:
+            idx = bisect.bisect_left(self.gt_stamps, t)
+            if self.leica_offset is not None:
+                # 棱镜约 6.5 Hz，按点云时刻插值。缺测超过 0.5 秒时跳过，避免跨断点估计。
+                if idx < len(self.gt_stamps) and self.gt_stamps[idx] == t:
+                    reference = self.gt_local_pos[idx]
+                elif 0 < idx < len(self.gt_stamps):
+                    gap = self.gt_stamps[idx] - self.gt_stamps[idx - 1]
+                    if not 0.0 < gap <= 0.5:
+                        return
+                    alpha = (t - self.gt_stamps[idx - 1]) / gap
+                    reference = (1.0 - alpha) * self.gt_local_pos[idx - 1] + alpha * self.gt_local_pos[idx]
+                else:
+                    return
+                self.matched_est.append(pos + quat_to_rot(q.x, q.y, q.z, q.w) @ self.leica_offset)
+                self.matched_gt.append(reference)
+                return
+            best_i = -1
+            best_dt = self.max_sync_diff
+            for cand in (idx - 1, idx):
+                if 0 <= cand < len(self.gt_stamps):
+                    dt = abs(self.gt_stamps[cand] - t)
+                    if dt < best_dt:
+                        best_dt = dt
+                        best_i = cand
+            if best_i >= 0:
+                self.matched_est.append(pos)
+                self.matched_gt.append(self.gt_local_pos[best_i])
+
+    def _save_traj(self):
+        if not self.output_traj or not self.est_records:
+            return
+        out = Path(self.output_traj).expanduser().resolve()
+        out.parent.mkdir(parents=True, exist_ok=True)
+        with out.open('w', encoding='utf-8') as f:
+            for rec in self.est_records:
+                f.write(
+                    f'{rec[0]:.6f} {rec[1]:.6f} {rec[2]:.6f} {rec[3]:.6f} '
+                    f'{rec[4]:.6f} {rec[5]:.6f} {rec[6]:.6f} {rec[7]:.6f}\n'
+                )
+
+    def _report_and_flush(self):
+        self._save_traj()
+        if self.gt_local_pos.shape[0] > 0:
+            self._publish_gt_path()
+        if len(self.matched_est) >= 5:
+            ate3, ate2, max3 = umeyama_se3_ate(
+                np.asarray(self.matched_est), np.asarray(self.matched_gt))
+            self.get_logger().info(
+                f'[M2DGR Eval] poses={len(self.est_records)} matched={len(self.matched_est)} '
+                f'dist={self.path_length:.2f}m | SE3 ATE RMSE={ate3:.3f}m (XY={ate2:.3f}m, max={max3:.3f}m)'
+            )
+        elif self.est_records:
+            self.get_logger().info(
+                f'[M2DGR Eval] poses={len(self.est_records)} dist={self.path_length:.2f}m '
+                f'(no TUM GT matched yet)'
+            )
+
+    def finalize(self):
+        self._save_traj()
+        if len(self.matched_est) >= 5:
+            ate3, ate2, max3 = umeyama_se3_ate(
+                np.asarray(self.matched_est), np.asarray(self.matched_gt))
+            print(
+                f'[M2DGR Eval Final] poses={len(self.est_records)} matched={len(self.matched_est)} '
+                f'dist={self.path_length:.2f}m | SE3 ATE RMSE={ate3:.3f}m (XY={ate2:.3f}m, '
+                f'max={max3:.3f}m)',
+                flush=True,
+            )
+
+
+def main():
+    rclpy.init()
+    node = M2DGRGroundTruthEvaluator()
+    try:
+        rclpy.spin(node)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        node.finalize()
+        node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
+
+
+if __name__ == '__main__':
+    main()

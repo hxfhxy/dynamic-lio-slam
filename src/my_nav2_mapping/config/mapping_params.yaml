@@ -1,0 +1,11 @@
+cloud_mapper:
+  ros__parameters:
+    map_frame: odom
+    map_voxel_leaf: 0.1
+    max_voxels: 2000000
+    publish_rate: 1.0
+    remove_dynamic_voxels: true
+    # Empty creates a fresh /tmp/my_nav2_mapping_* session. Use a new persistent
+    # directory for long-term archival; snapshots can be exported separately.
+    archive_directory: ""
+    load_path: ""

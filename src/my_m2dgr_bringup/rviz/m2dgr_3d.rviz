@@ -1,0 +1,171 @@
+Panels:
+  - Class: rviz_common/Displays
+    Name: Displays
+  - Class: rviz_common/Views
+    Name: Views
+Visualization Manager:
+  Class: ""
+  Displays:
+    - Class: rviz_default_plugins/Grid
+      Name: Grid
+      Enabled: false
+      Cell Size: 5
+      Plane Cell Count: 40
+      Color: 80; 85; 95
+      Reference Frame: <Fixed Frame>
+      Value: false
+    - Class: rviz_default_plugins/TF
+      Name: TF
+      Enabled: true
+      Frame Timeout: 15
+      Marker Scale: 0.4
+      Show Arrows: false
+      Show Axes: true
+      Show Names: false
+      Value: true
+    - Class: rviz_default_plugins/PointCloud2
+      Name: Global 3D Map
+      Enabled: true
+      Topic:
+        Value: /mapping/map
+        Depth: 1
+        Durability Policy: Transient Local
+        History Policy: Keep Last
+        Reliability Policy: Reliable
+      Style: Points
+      Size (Pixels): 1
+      Size (m): 0.03
+      Position Transformer: XYZ
+      Color Transformer: AxisColor
+      Axis: Z
+      Autocompute Value Bounds: false
+      Min Value: -0.4
+      Max Value: 6.5
+      Use Fixed Frame: true
+      Invert Rainbow: true
+      Alpha: 0.6
+      Decay Time: 0
+      Value: true
+    - Class: rviz_default_plugins/PointCloud2
+      Name: Live Static Scan
+      Enabled: false
+      Topic:
+        Value: /static_points
+        Depth: 2
+        Durability Policy: Volatile
+        History Policy: Keep Last
+        Reliability Policy: Reliable
+      Style: Points
+      Size (Pixels): 1
+      Size (m): 0.03
+      Color Transformer: FlatColor
+      Color: 190; 205; 220
+      Alpha: 0.3
+      Decay Time: 0
+      Value: false
+    - Class: rviz_default_plugins/PointCloud2
+      Name: Dynamic Obstacles
+      Enabled: true
+      Topic:
+        Value: /dynamic_points
+        Depth: 5
+        Durability Policy: Volatile
+        History Policy: Keep Last
+        Reliability Policy: Reliable
+      Style: Points
+      Size (Pixels): 2
+      Size (m): 0.05
+      Color Transformer: FlatColor
+      Color: 255; 90; 40
+      Alpha: 0.85
+      Decay Time: 0
+      Value: true
+    - Class: rviz_default_plugins/MarkerArray
+      Name: Dynamic Tracks
+      Enabled: true
+      Topic:
+        Value: /dynamic_markers
+        Depth: 5
+        Durability Policy: Volatile
+        History Policy: Keep Last
+        Reliability Policy: Reliable
+      Value: true
+    - Class: rviz_default_plugins/Path
+      Name: Estimated Trajectory
+      Enabled: true
+      Topic:
+        Value: /mapping/trajectory
+        Depth: 1
+        Durability Policy: Transient Local
+        History Policy: Keep Last
+        Reliability Policy: Reliable
+      Color: 245; 245; 250
+      Line Style: Billboards
+      Line Width: 0.06
+      Pose Style: None
+      Value: true
+    - Class: rviz_default_plugins/Path
+      Name: M2DGR Ground Truth
+      Enabled: true
+      Topic:
+        Value: /m2dgr/gt_path
+        Depth: 1
+        Durability Policy: Transient Local
+        History Policy: Keep Last
+        Reliability Policy: Reliable
+      Color: 0; 225; 160
+      Line Style: Billboards
+      Line Width: 0.04
+      Pose Style: None
+      Value: true
+  Global Options:
+    Background Color: 30; 36; 44
+    Fixed Frame: odom
+    Frame Rate: 30
+  Tools:
+    - Class: rviz_default_plugins/Interact
+    - Class: rviz_default_plugins/MoveCamera
+    - Class: rviz_default_plugins/Select
+  Views:
+    Current:
+      Class: rviz_default_plugins/Orbit
+      Distance: 45
+      Pitch: 1.15
+      Yaw: 0.75
+      Focal Point:
+        X: 0
+        Y: 0
+        Z: 0
+      Target Frame: base_footprint
+    Saved:
+      - Class: rviz_default_plugins/TopDownOrtho
+        Name: Top-Down Blueprint
+        Near Clip Distance: 0.01
+        Scale: 26
+        Angle: 0.0
+        X: 0.0
+        Y: 0.0
+        Target Frame: base_footprint
+      - Class: rviz_default_plugins/Orbit
+        Name: Top-Down Campus
+        Distance: 75
+        Pitch: 1.54
+        Yaw: 0.0
+        Focal Point:
+          X: 0
+          Y: 0
+          Z: 0
+        Target Frame: base_footprint
+      - Class: rviz_default_plugins/Orbit
+        Name: 3D Follow Robot
+        Distance: 22
+        Pitch: 0.65
+        Yaw: -1.1
+        Focal Point:
+          X: 0
+          Y: 0
+          Z: 0
+        Target Frame: base_footprint
+Window Geometry:
+  Width: 1440
+  Height: 900

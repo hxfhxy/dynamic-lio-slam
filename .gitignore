@@ -8,9 +8,11 @@ __pycache__/
 *.py[cod]
 *.egg-info/
 
-# 数据集与运行产物：官方 bag / 转换后 bag / 地图归档不入库
+# 数据集与运行产物：官方 bag / 转换后 bag / 官方真值 / 地图归档不入库
 bags/
 maps/
+gt/*.txt
+!gt/m2dgr_smoke_test_gt.txt
 *.bag
 *.db3
 *.pcd

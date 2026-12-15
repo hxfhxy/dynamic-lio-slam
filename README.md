@@ -1,18 +1,83 @@
 # m2dgr-lio-mapping
 
-把 `personal_nav2_robot` 里的感知 / 里程计 / 动态过滤 / 三维建图模块移植并且优化到 **SJTU-ViSYS M2DGR** 实车数据集上，用 ROS 2 bag 回放真实 Velodyne VLP-32C 点云、Handsfree A9 IMU 和官方 TUM 真值，验证**陀螺仪辅助松耦合 3D LiDAR-IMU 前端**、帧到局部子地图 GICP 配准、在线动静分离与去重影、三维稀疏体素建图和轨迹精度。
+<p align="center">
+  <strong>ROS 2 Humble · 陀螺仪辅助松耦合 3D LiDAR-IMU 里程计 · 源头动态去重影 · 稠密三维体素建图</strong>
+</p>
 
+<p align="center">
+  <img src="https://img.shields.io/badge/ROS_2-Humble-22314E?logo=ros&logoColor=white" alt="ROS 2 Humble" />
+  <img src="https://img.shields.io/badge/Ubuntu-22.04-E95420?logo=ubuntu&logoColor=white" alt="Ubuntu 22.04" />
+  <img src="https://img.shields.io/badge/C%2B%2B-17-00599C?logo=cplusplus&logoColor=white" alt="C++17" />
+  <img src="https://img.shields.io/badge/GICP-small__gicp-4B8BBE" alt="small_gicp" />
+  <img src="https://img.shields.io/badge/License-MIT-green.svg" alt="MIT License" />
+</p>
+
+本项目将差速机器人仿真工程 [personal_nav2_robot](https://github.com/hxfhxy/personal_nav2_robot) 中的感知、里程计、动态过滤与三维建图模块移植并深度优化到实车数据集上，面向 **SJTU-ViSYS M2DGR**（Velodyne VLP-32C + Handsfree A9 150 Hz IMU）以及 **KITTI Odometry `07`**（Velodyne HDL-64E + 100 Hz OXTS IMU）实车回放，验证**6-DoF 帧到局部子地图 GICP 配准、IMU 逐点去畸变、三道防线在线动态去重影、稠密稀疏体素建图与 TUM 轨迹精度评测**。
+
+> **声明**：本仓库为实车 **ROS 2 bag 离线回放工程**，不包含任何第三方原始 bag 或官方真值（`bags/`、`maps/`、`gt/*.txt` 已在 `.gitignore` 中忽略）。内置合成验证包支持克隆后免数据集一键跑通。
 
 ---
 
-## 主要功能
+## 效果预览
 
-- **GICP 帧到局部子地图里程计**：关键帧管理、局部子图配准、保留地面点约束 6-DoF 垂向自由度、带 Z 向跳变门控与恒速初值预测
-- **IMU 实用化处理**：静止段陀螺仪零偏标定、帧间旋转预测、Velodyne 逐点运动去畸变（不做加速度积分）
-- **6-DoF / 平面模式切换**：室外用完整 SE(3)，室内平地可切 SE(2)
-- **在线动态去重影**：源头 `StaticDynamicFilter` 动静点云分离（基于 Dynablox 腐蚀自由空间一致性与多帧速度跟踪）+ 建图端球面可见性动态体素在线清理 + `min_voxel_points` 孤立飞点过滤
-- **三维稀疏体素建图与可视化**：关键帧点云归档、PCD 快照、地图保存 / 加载服务；RViz 使用 1 px 半透明固定色带与 3D Orbit 视角
-- **TUM 格式轨迹输出**：配合官方真值实时计算 SE(3) 对齐后的位置 ATE RMSE，也可用 `evo` 离线评测
+<p align="center">
+  <img src="results/door_02_cloud.png" width="92%" alt="M2DGR door_02 3D Point Cloud Map" />
+</p>
+
+<p align="center">
+  <img src="results/door_02_trajectory.png" width="92%" alt="M2DGR door_02 Trajectory and Error" />
+</p>
+
+> 上图为仓库留档的早期 `0.15 m` 体素基线预览（91 关键帧 / 30.5 万点）；当前主分支已升级至 `0.05 m` 稠密体素 + 保留地面点 6-DoF 约束 + 垂向 Z 跳变门控 + 1 px 半透明固定色带渲染，完整对比指标见下方 [实车验证结果](#实车验证结果)。
+
+---
+
+## 核心特性
+
+- **6-DoF / SE(2) 可切换 GICP 局部子地图前端**
+  - 基于多线程 `small_gicp` 局部平面协方差配准，维护有界关键帧局部子图并复用 KD 树与协方差；
+  - 保留地面点参与 6-DoF 配准维持垂向满秩，配合随 `dt` 自适应的平移、旋转及 **垂向 Z 跳变门控**，消除进楼/过门处的错层重影；室内纯平地可传 `planar:=true` 切 SE(2)。
+- **陀螺仪辅助松耦合 LIO**
+  - 启动静止段自动估计三轴陀螺仪零偏，按点云逐点时间偏移做 64 档查表旋转去畸变与帧间旋转初值预测（不做加速度预积分）；IMU 缺失或越界时自动平滑回退纯雷达预测。
+- **三道防线在线动态去重影（纯几何、无需深度学习检测）**
+  1. **源头拦截**：`StaticDynamicFilter`（参考 [Dynablox](https://github.com/ethz-asl/dynablox) 3×3×3 腐蚀自由空间一致性 + 2D 网格聚类 + 多帧质心速度跟踪与折返记忆）实时输出 `/dynamic_clusters` 圆柱包络，前端在写入局部子图和建图关键帧前直接剥离动态点；
+  2. **事后擦除**：`MappingSession` 在每帧关键帧融合后构建 `360×24` 球面深度图，对仅出现少数帧且随后被激光射线反复穿透的漏网残影体素执行在线删除；
+  3. **飞点抑制**：`min_voxel_points: 2` 过滤仅被单次命中的孤立噪点，同时保证首帧不空白。
+- **稠密稀疏体素建图与归档**
+  - 按 `0.05 m`（M2DGR）/`0.15 m`（KITTI）累积体素质心，每帧关键帧以 `binary_compressed` PCD + `pose.yaml` 原子落盘归档（预留后端闭环重建接口），支持 `/mapping/save_map` 与 `/mapping/load_map` 异步快照服务。
+- **自动化 TUM 实时评测与消融实验**
+  - `m2dgr_gt_eval.py` 实时发布 `/m2dgr/gt_path`、计算 Umeyama SE(3) 对齐后的 3D / XY ATE RMSE，并导出标准 TUM 轨迹兼容 `evo` 离线评测；支持一键开关 `use_imu`、`deskew`、`dynamic_filter`、`planar` 做消融对照。
+
+---
+
+## 系统架构与数据流
+
+```text
+ros2 bag play (--clock)
+  ├── /velodyne_points (32/64 线点云) ───────────────┬───────────────────────────────┐
+  └── /handsfree/imu 或 /kitti/imu (150/100 Hz)      │                               │
+                                                     ▼                               ▼
+  static TF: base_footprint ──► imu_link ──► velodyne                     ┌───────────────────────┐
+                                                     │                    │ dynamic_point_filter  │
+                                                     ▼                    │  (StaticDynamicFilter)│
+                                         ┌─────────────────────────┐      │  查 TF: odom→velodyne │
+                                         │     gicp_frontend       │◄─────┤  /dynamic_clusters    │
+                                         │  (small_gicp + 陀螺去畸变)│      │  /dynamic_points      │
+                                         └───────┬─────────┬───────┘      │  /dynamic_markers     │
+                                                 │         │              │  /static_points       │
+                    TF: odom → base_footprint ───┘         │              └───────────────────────┘
+                    /odom, /lidar_odom                     │
+                    /frontend/local_submap                 │ /frontend/mapping_keyframe
+                    /frontend/keyframes                    │ (id + stamp + 6-DoF T_odom_lidar + 静态稠密点云)
+                                │                          ▼
+                                ▼             ┌─────────────────────────┐
+                    ┌───────────────────┐     │      cloud_mapper       │
+                    │   m2dgr_gt_eval   │     │    (MappingSession)     │
+                    │  SE(3) ATE & TUM  │     │  /mapping/map           │
+                    │  /m2dgr/gt_path   │     │  /mapping/trajectory    │
+                    └───────────────────┘     │  /mapping/save_map 服务  │
+                                              └─────────────────────────┘
+```
 
 ---
 
@@ -21,46 +86,42 @@
 ```text
 .
 ├── src/
-│   ├── my_nav2_interfaces/   # MappingKeyframe 消息、MapFile 服务
+│   ├── my_nav2_interfaces/   # MappingKeyframe 消息、MapFile 快照服务
 │   ├── my_nav2_frontend/     # GICP 前端、IMU 陀螺仪去畸变、关键帧子图、6-DoF/平面位姿
-│   ├── my_nav2_mapping/      # 三维体素建图、在线动态体素清理、PCD/快照保存与加载
-│   ├── my_nav2_costmap/      # StaticDynamicFilter 源头动静分离（保留的 TemporalVoxelLayer 插件回放时不启动）
-│   └── my_m2dgr_bringup/     # M2DGR 回放 launch、配置、RViz、转换与评测脚本
-├── convert_bag.sh            # ROS 1 .bag → ROS 2 bag，只保留雷达和 IMU
-├── run_m2dgr.sh              # 一键编译、回放、建图、评测
-├── gt/                       # TUM 格式真值；仅自带合成验证真值，官方真值需自行下载（不入库）
-├── bags/                     # 转换后的 ROS 2 bag，不入库
-├── maps/                     # 地图归档目录，不入库
-└── results/                  # 轨迹与评测输出，默认不入库（仅保留少量示例基线图/指标）
+│   ├── my_nav2_mapping/      # 三维体素建图、球面可见性动态体素清理、PCD/快照保存与加载
+│   ├── my_nav2_costmap/      # StaticDynamicFilter 源头动静分离（沿用的 TemporalVoxelLayer 回放时不启动）
+│   └── my_m2dgr_bringup/     # M2DGR / KITTI 回放 launch、参数、RViz、转包与评测脚本
+├── convert_bag.sh            # M2DGR ROS 1 .bag → ROS 2 bag（剥离相机，只保留雷达与 IMU）
+├── run_m2dgr.sh              # 一键编译、回放、建图、可视化与精度评测
+├── gt/                       # 仅自带合成测试真值；M2DGR / KITTI 官方真值不入库
+├── bags/                     # 本地 ROS 2 bag，不入库
+├── maps/                     # 关键帧与三维地图归档，不入库
+└── results/                  # 轨迹与评测输出（默认不入库，仅保留 door_02 基线预览图/指标）
 ```
-
-**仓库不包含**：M2DGR 原始 bag、转换后的 bag、官方真值 `gt/*.txt`、PCD 地图归档、`build/`、`install/`、`log/`。数据集使用请遵循 [M2DGR 官方仓库](https://github.com/SJTU-ViSYS/M2DGR) 的许可与引用要求。
 
 ---
 
-## 环境
+## 环境与编译
 
-- Ubuntu 22.04 + ROS 2 Humble
-- 系统与 ROS 依赖：
+- **系统**：Ubuntu 22.04 + ROS 2 Humble
+- **安装 ROS 与 C++ 依赖**：
 
 ```bash
-sudo apt install \
+sudo apt update && sudo apt install -y \
   ros-humble-nav2-costmap-2d ros-humble-nav2-util \
   ros-humble-pcl-conversions ros-humble-tf2-eigen \
   ros-humble-pluginlib ros-humble-rviz2 ros-humble-rosbag2 \
   libpcl-dev libeigen3-dev libusb-1.0-0-dev
 ```
 
-- Python 转换工具：`pip install --user rosbags`
-- 可选离线评测工具：`pip install --user evo`
+- **Python 工具**（转换 M2DGR ROS 1 bag / 可选离线评测）：
 
-`small_gicp v1.0.0` 由 CMake FetchContent 在首次编译时下载，前端保持 Release 优化构建。
+```bash
+pip install --user rosbags
+pip install --user evo   # 可选
+```
 
----
-
-## 快速开始：内置合成验证包
-
-不需要下载数据集，先跑通完整链路：
+- **编译**（首次编译由 CMake FetchContent 自动拉取 `small_gicp v1.0.0`，建议 Release 构建）：
 
 ```bash
 git clone https://github.com/hxfhxy/m2dgr-lio-mapping.git
@@ -69,94 +130,91 @@ cd m2dgr-lio-mapping
 source /opt/ros/humble/setup.bash
 colcon build --cmake-args -DCMAKE_BUILD_TYPE=Release
 source install/setup.bash
-
-./run_m2dgr.sh
 ```
 
-`run_m2dgr.sh` 在无位置参数时会优先检查本地是否已有 `bags/door_02_ros2`；若不存在，则自动生成合成验证包 `bags/m2dgr_smoke_test` 和配套真值，然后启动回放、RViz 和精度评测。
+---
 
-无界面运行：
+## 快速开始
+
+### 1. 免数据集一键验通（内置合成验证包）
 
 ```bash
+./run_m2dgr.sh            # 无本地 door_02_ros2 时自动生成 bags/m2dgr_smoke_test 并启动 RViz
 ./run_m2dgr.sh rviz:=false
 ```
 
----
+### 2. 回放真实 M2DGR 序列
 
-## 使用真实 M2DGR 序列
-
-### 1. 下载数据与真值
-
-到 [SJTU-ViSYS/M2DGR](https://github.com/SJTU-ViSYS/M2DGR) 下载 `.bag` 和对应 `gt/*.txt`，把官方真值放到本仓库 `gt/`（已被 `.gitignore` 忽略，不会被提交）。
-
-常用 M2DGR 测试序列：
-
-- `door_02.bag`：室外进楼，本工程实测序列
-- `gate_01.bag`：室外校门环路
-- `walk_01.bag`：室外园区往返
-- `hall_01.bag` / `hall_02.bag`：室内大厅，含真实行人
-
-### 2. 转换 ROS 1 bag
-
-脚本会删掉相机等无关 topic，只保留 `/velodyne_points` 和 `/handsfree/imu`：
+1. 从 [SJTU-ViSYS/M2DGR](https://github.com/SJTU-ViSYS/M2DGR) 下载 `.bag`（推荐 `door_02.bag`、`gate_01.bag`、`hall_01.bag`）及对应 `gt/*.txt`（放至本仓库 `gt/`）。
+2. 剥离无压缩相机、瘦身转换为 ROS 2 bag（如 `door_02.bag` 9.8 GB → `bags/door_02_ros2` 1.4 GB）：
 
 ```bash
 ./convert_bag.sh /path/to/door_02.bag bags/door_02_ros2
-
-# 只截取前 120 秒
+# 可选仅截取前 120 秒：
 ./convert_bag.sh /path/to/gate_01.bag bags/gate_01_120s --duration 120
 ```
 
-### 3. 回放与评测
+3. 启动回放、3D 建图与实时评测：
 
 ```bash
-# 室外，完整 6-DoF
+# 室外 / 进楼，完整 6-DoF
 ./run_m2dgr.sh bags/door_02_ros2 gt/door_02.txt
 
-# 室内平地，启用 SE(2) 约束
+# 室内纯平地大厅，启用 SE(2) 平面约束
 ./run_m2dgr.sh bags/hall_01_ros2 gt/hall_01.txt planar:=true
 
-# 加速回放
-./run_m2dgr.sh bags/gate_01_ros2 gt/gate_01.txt rate:=1.5
-
-# 消融实验：关 IMU / 关去畸变 / 关动静分离
+# 消融对照：关 IMU / 关去畸变 / 关源头动静分离
 ./run_m2dgr.sh bags/door_02_ros2 gt/door_02.txt use_imu:=false deskew:=false dynamic_filter:=false
 ```
 
-### 4. 常用参数
+### 3. 一键拉取并回放 KITTI Odometry `07`（695 m 城市大闭环）
 
-`run_m2dgr.sh` 的前两个位置参数是 bag 路径和真值路径，后续用 `key:=value`：
-
-| 参数 | 默认 | 说明 |
-|---|---:|---|
-| `rate` | `1.0` | bag 回放倍速 |
-| `planar` | `false` | `true` 强制平面 SE(2) 位姿 |
-| `use_imu` | `true` | 使用 IMU 旋转预测 |
-| `deskew` | `true` | Velodyne 逐点 IMU 去畸变 |
-| `dynamic_filter` | `true` | 源头动静点云分离 |
-| `rviz` | `true` | 是否启动 RViz |
-| `points_topic` | `/velodyne_points` | 点云话题 |
-| `imu_topic` | `/handsfree/imu` | IMU 话题 |
-
-完整 launch 参数见 `src/my_m2dgr_bringup/launch/m2dgr_replay.launch.py`。
-
----
-
-## 输出
-
-- 轨迹：`results/<session>_traj_est.txt`（默认 `<bag_name>`，同名已存在时附加时间戳），标准 TUM 格式
-- 三维地图归档：`maps/<session>/`
-- RViz（`m2dgr_3d.rviz`）默认显示：`/mapping/map`（全局三维地图）、`/mapping/trajectory`（估计轨迹）、`/m2dgr/gt_path`（官方真值轨迹）、`/dynamic_points` 与 `/dynamic_markers`（动态障碍点与跟踪框），另可按需勾选 `/static_points`
-- 保存 PCD 快照：
+内置脚本支持通过 HTTP Range 只拉取官方 S3 中的 64 线 Velodyne 点云与 100 Hz OXTS IMU（跳过 2.3 GB 相机图像，生成约 2.0 GB ROS 2 bag + TUM 真值）：
 
 ```bash
 source /opt/ros/humble/setup.bash
-source install/setup.bash
-ros2 service call /mapping/save_map my_nav2_interfaces/srv/MapFile \
-  "{path: 'maps/door_02_snapshot'}"
+python3 src/my_m2dgr_bringup/scripts/download_kitti_07_bag.py --bag-out bags/kitti_07_ros2 --gt-out gt/kitti_07.txt
+
+# run_m2dgr.sh 自动识别 kitti* 前缀并切换至 KITTI 官方外参与参数预设
+./run_m2dgr.sh bags/kitti_07_ros2
 ```
 
-离线评测：
+### 常用启动参数
+
+`run_m2dgr.sh` 前两个位置参数依次为 bag 路径和真值路径，后续支持 `key:=value`：
+
+| 参数 | 默认 | 说明 |
+|---|---:|---|
+| `dataset` | `m2dgr` | 数据集预设：`m2dgr` 或 `kitti`（`kitti*` 包名自动启用） |
+| `rate` | `1.0` | bag 回放倍速 |
+| `planar` | `false` | `true` 强制平面 SE(2) 位姿（室内平地推荐） |
+| `use_imu` | `true` | 使用 IMU 陀螺仪旋转预测 |
+| `deskew` | 按预设 | 逐点 IMU 去畸变（`m2dgr` 默认 `true`，`kitti` sync 包默认 `false`） |
+| `dynamic_filter` | `true` | 源头 `StaticDynamicFilter` 动静分离 |
+| `rviz` | `true` | 是否启动 RViz2（`m2dgr_3d.rviz`，3D Orbit 视角） |
+| `points_topic` | `/velodyne_points` | 3D 点云输入话题 |
+| `imu_topic` | 按预设 | IMU 输入话题（`m2dgr` 为 `/handsfree/imu`，`kitti` 为 `/kitti/imu`） |
+
+完整参数见 [m2dgr_replay.launch.py](src/my_m2dgr_bringup/launch/m2dgr_replay.launch.py)。
+
+---
+
+## 输出与地图快照
+
+- **TUM 轨迹**：`results/<session>_traj_est.txt`（同名已存在时自动加时间戳）
+- **三维地图归档**：`maps/<session>/`（含每帧 `keyframes/<id>/{cloud.pcd,pose.yaml}`）
+- **RViz 默认图层**（[m2dgr_3d.rviz](src/my_m2dgr_bringup/rviz/m2dgr_3d.rviz)）：
+  - `/mapping/map`（1 px、Alpha 0.6、固定 `-0.4~6.5 m` Invert Rainbow 色带）
+  - `/mapping/trajectory`（0.06 m 白色估计轨迹）与 `/m2dgr/gt_path`（青绿色官方真值）
+  - `/dynamic_points` 与 `/dynamic_markers`（橙色动态点与跟踪框），另可按需勾选 `/static_points`
+- **保存 PCD 快照**：
+
+```bash
+source /opt/ros/humble/setup.bash && source install/setup.bash
+ros2 service call /mapping/save_map my_nav2_interfaces/srv/MapFile "{path: 'maps/door_02_snapshot'}"
+```
+
+- **离线 `evo` 评测**：
 
 ```bash
 evo_ape tum gt/door_02.txt results/door_02_ros2_traj_est.txt -a -p
@@ -164,37 +222,51 @@ evo_ape tum gt/door_02.txt results/door_02_ros2_traj_est.txt -a -p
 
 ---
 
-## 示例结果：door_02
+## 实车验证结果
 
-127 秒实车序列 `door_02`（1,271 帧 Velodyne VLP-32C 点云、18,271 条 IMU）：
+### 1. M2DGR `door_02`（室外上坡进楼，127 s，1,271 帧 VLP-32C + 18,271 条 IMU）
 
-- **当前版本实测**（`0.05 m` 体素 + 保留地面点参与 6-DoF 配准 + 垂向 Z 跳变门控 + 6-DoF 动态过滤与可见性去重影）：
-  - GICP 未收敛由早期基线的 13 帧降至 **1 帧**
-  - 单帧最大垂向跳变由 43.5 cm 降至 **6.4 cm**，关键帧无 >8 cm 错层
-  - 估计轨迹总长 **56.88 m**（GT 55.90 m），累积 145 个关键帧、约 124 万稠密体素
-  - 在校正 Leica 棱镜杆臂与坐标系朝向口径后，3D 位置 ATE RMSE 为 **6.73 cm**（XY 6.05 cm / Z 2.95 cm）
-- **基线留档预览**：仓库内 `results/door_02_cloud.png`、`results/door_02_trajectory.png`、`results/door_02_metrics.json` 和 `results/door_02_position_errors.csv` 为早期 `0.15 m` 体素基线留档（91 关键帧 / 30.5 万点 / 13 帧未收敛，原始 Leica 坐标直接 SE(3) 对齐下 3D ATE RMSE 30.6 cm、P95 51.0 cm）。
+| 版本 | 体素边长 | GICP 未收敛 | 最大单帧 \|dz\| | 轨迹长（GT 55.90 m） | 关键帧 / 体素数 | 3D ATE RMSE |
+|---|---:|---:|---:|---:|---:|---:|
+| 早期基线（`results/door_02_*` 留档） | `0.15 m` | 13 帧 | 43.52 cm | 61.19 m | 91 / 30.5 万 | 30.6 cm（原始 Leica 直接对齐） |
+| **当前版本（保留地面 + Z 门控 + 去重影）** | **`0.05 m`** | **1 帧** | **6.42 cm** | **56.88 m** | **145 / 124.4 万** | **6.73 cm**（XY 6.05 / Z 2.95 cm，校正棱镜杆臂与朝向口径） |
 
-注：上述均为轨迹误差，不等同于地图几何误差。
+### 2. KITTI Odometry `07`（城市街区 695 m 闭环，115 s，1,101 帧 HDL-64E + 11,532 条 IMU）
 
----
+| 序列 | 匹配帧数 | GICP 未收敛 / 拒帧 | 轨迹长（GT 694.7 m） | SE(3) ATE RMSE（开环） | 回到起点闭环错位（开环） |
+|---|---:|---:|---:|---:|---:|
+| **`kitti_07`** | **1,101 / 1,101** | **0 / 0** | **693.46 m**（尺度误差 0.18%） | **3D 0.973 m**（XY 0.389 m / Z 0.892 m） | 3D 3.112 m（XY 1.074 m / Z -2.921 m） |
 
-## 已知限制
-
-- 这是 **rosbag 离线回放**，不是实车实时闭环控制
-- 前端为**陀螺仪辅助松耦合**（旋转预测与逐点去畸变），不做加速度积分 / 紧耦合预积分
-- 没有回环检测和位姿图后端，长距离大环路运行会累积漂移
-- 在线去重影（源头动静分离 + 球面可见性动态体素清理 + `min_voxel_points` 飞点过滤）针对常见移动目标；长时间静止后移走的大物体或无回环漂移造成的重影，若用于高精度先验定位地图仍需离线清理或后端优化
-- 外参、地面过滤和动态分离参数针对 M2DGR 平台与园区 / 大厅场景，换平台需重新标定与调参
+> 注：上述均为轨迹位置误差，不等同于地图几何误差。KITTI `07` 完整暴露了 700 m 级纯开环里程计的垂向累计漂移，将作为下一阶段加入回环检测与 6-DoF 位姿图优化（PGO）的对照基线。
 
 ---
 
-## 许可
+## 单元测试
 
-本仓库代码使用 MIT License，详见 `LICENSE`。M2DGR 原始数据与官方真值均不包含在本仓库中，使用时请遵循官方仓库的许可与引用要求。
+```bash
+source /opt/ros/humble/setup.bash && source install/setup.bash
+colcon test --packages-select my_nav2_frontend my_nav2_mapping my_nav2_costmap --event-handlers console_direct+
+colcon test-result --verbose
+```
 
-## 来源
+覆盖 GICP 帧间/子图配准与跳变拒绝、陀螺仪分段积分与缺测回退、三维体素融合/球面可见性动态清理/孤立飞点过滤/快照往返、`StaticDynamicFilter` 自由空间一致性与跟踪回归。
 
-- 数据集：[SJTU-ViSYS/M2DGR](https://github.com/SJTU-ViSYS/M2DGR)
-- 前端 GICP：[small_gicp](https://github.com/koide3/small_gicp)
+---
+
+## 已知限制与后续计划
+
+- 当前为 **rosbag 离线回放**，不含实车闭环控制；
+- 前端为**陀螺仪辅助松耦合**（旋转预测 + 逐点去畸变），不做加速度预积分；
+- **暂无回环检测与位姿图后端（PGO）**：长距离大环路（如 700 m KITTI `07`）会累积垂向与水平漂移；关键帧原始点云与位姿已按序号归档，后续计划接入 **Scan Context / 半径召回 + GICP 几何验证 + 6-DoF PGO + 全局地图重建**；
+- 在线去重影覆盖常见移动行人/车辆，长期停放后移走的物体或无回环重影仍需离线清理或后端优化。
+
+---
+
+## 许可与致谢
+
+本仓库代码使用 **MIT License**，详见 [LICENSE](LICENSE)。M2DGR 与 KITTI 原始数据及官方真值均不包含在本仓库中，使用时请遵循对应官方数据集的许可与引用要求。
+
+- 实车数据集：[SJTU-ViSYS/M2DGR](https://github.com/SJTU-ViSYS/M2DGR) · [KITTI Odometry](https://www.cvlibs.net/datasets/kitti/eval_odometry.php)
+- 仿真上游工程：[personal_nav2_robot](https://github.com/hxfhxy/personal_nav2_robot)
+- 前端 GICP 配准：[small_gicp](https://github.com/koide3/small_gicp)
 - 源头动静分离思路参考：[Dynablox](https://github.com/ethz-asl/dynablox)

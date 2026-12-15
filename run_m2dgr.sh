@@ -72,12 +72,24 @@ fi
 OUT_TRAJ="${ROOT_DIR}/results/${SESSION}_traj_est.txt"
 ARCHIVE_DIR="${ROOT_DIR}/maps/${SESSION}"
 
+DATASET_ARG=()
+if [[ "${BAG_NAME}" == kitti* ]]; then
+  HAS_DATASET=0
+  for arg in "$@"; do
+    [[ "${arg}" == dataset:=* ]] && HAS_DATASET=1
+  done
+  if [[ "${HAS_DATASET}" -eq 0 ]]; then
+    DATASET_ARG=("dataset:=kitti")
+  fi
+fi
+
 echo "[M2DGR] Bag       : ${BAG_PATH}"
 echo "[M2DGR] TUM GT    : ${GT_PATH:-<未指定>}"
 echo "[M2DGR] Out Traj  : ${OUT_TRAJ}"
 echo "[M2DGR] 3D Archive: ${ARCHIVE_DIR}"
 
 exec ros2 launch my_m2dgr_bringup m2dgr_replay.launch.py \
+  "${DATASET_ARG[@]}" \
   "bag:=${BAG_PATH}" \
   ${GT_PATH:+"gt_file:=${GT_PATH}"} \
   "output_traj:=${OUT_TRAJ}" \

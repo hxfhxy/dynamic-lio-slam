@@ -109,15 +109,21 @@ class M2DGRGroundTruthEvaluator(Node):
             if p.is_file():
                 self.gt_stamps, self.gt_pos, gt_quats = load_tum_gt(p)
                 if self.gt_stamps:
+                    is_leica_pos_only = (
+                        p.stem.startswith(('door_', 'hall_', 'lift_')) and not np.any(gt_quats)
+                    )
+                    if is_leica_pos_only:
+                        # M2DGR Leica 全站仪真值列序为左手系 (N, E, H)，交换前两列还原为右手系 ENU (E, N, H)
+                        self.gt_pos = self.gt_pos[:, [1, 0, 2]]
+                        # 车体底盘 -> IMU -> Velodyne 平移，叠加经轨迹反演验证的棱镜杆臂偏移（Velodyne 前向 +X）
+                        self.leica_offset = np.array([0.27255, -0.00053, 0.72 + 0.17954]) + np.array(
+                            [0.21374, -0.00146, 0.68356])
+                        self.get_logger().info(
+                            'Leica position-only GT: converted (N,E,H)->ENU and evaluating prism positions')
                     r0 = quat_to_rot(*gt_quats[0])
                     p0 = self.gt_pos[0]
                     self.gt_local_pos = (r0.T @ (self.gt_pos - p0).T).T
-                    if p.stem.startswith(('door_', 'hall_', 'lift_')) and not np.any(gt_quats):
-                        # 官方标定的棱镜在雷达系的位置，加上本工程 base -> IMU -> 雷达平移。
-                        self.leica_offset = np.array([0.27255, -0.00053, 0.72 + 0.17954]) + np.array(
-                            [-0.21374, 0.00146, 0.68356])
-                        self.get_logger().info('Leica position-only GT: evaluating prism positions')
-                    else:
+                    if not is_leica_pos_only:
                         self._publish_gt_path()
                     self.get_logger().info(
                         f'Loaded M2DGR TUM GT ({len(self.gt_stamps)} poses) from {p}')

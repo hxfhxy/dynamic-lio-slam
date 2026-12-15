@@ -28,7 +28,7 @@
   <img src="results/door_02_trajectory.png" width="92%" alt="M2DGR door_02 Trajectory and Error" />
 </p>
 
-> 上图为仓库留档的早期 `0.15 m` 体素基线预览（91 关键帧 / 30.5 万点）；当前主分支已升级至 `0.05 m` 稠密体素 + 保留地面点 6-DoF 约束 + 垂向 Z 跳变门控 + 1 px 半透明固定色带渲染，完整对比指标见下方 [实车验证结果](#实车验证结果)。
+> 上图为当前主分支在 M2DGR `door_02` 上的实测效果（`0.05 m` 稠密体素 / 145 关键帧 / 124.4 万体素 / 仅 1 帧未收敛，Leica ENU 棱镜 SE(3) 对齐后 3D ATE RMSE **6.73 cm**，95% 分位 **10.4 cm**）。
 
 ---
 
@@ -228,8 +228,10 @@ evo_ape tum gt/door_02.txt results/door_02_ros2_traj_est.txt -a -p
 
 | 版本 | 体素边长 | GICP 未收敛 | 最大单帧 \|dz\| | 轨迹长（GT 55.90 m） | 关键帧 / 体素数 | 3D ATE RMSE |
 |---|---:|---:|---:|---:|---:|---:|
-| 早期基线（`results/door_02_*` 留档） | `0.15 m` | 13 帧 | 43.52 cm | 61.19 m | 91 / 30.5 万 | 30.6 cm（原始 Leica 直接对齐） |
-| **当前版本（保留地面 + Z 门控 + 去重影）** | **`0.05 m`** | **1 帧** | **6.42 cm** | **56.88 m** | **145 / 124.4 万** | **6.73 cm**（XY 6.05 / Z 2.95 cm，校正棱镜杆臂与朝向口径） |
+| 早期基线（升级前对照） | `0.15 m` | 13 帧 | 43.52 cm | 61.19 m | 91 / 30.5 万 | 10.15 cm（ENU 棱镜口径；未换 ENU 旧脚本为 30.6 cm） |
+| **当前版本（保留地面 + Z 门控 + 去重影）** | **`0.05 m`** | **1 帧** | **6.42 cm** | **56.88 m** | **145 / 124.4 万** | **6.73 cm**（XY 5.99 / Z 3.07 cm，P95 10.4 cm，Max 18.3 cm） |
+
+> 评测口径说明：M2DGR `door_02.txt` 为 Leica 全站仪输出的左手系 `(N, E, H)` 棱镜位置；[m2dgr_gt_eval.py](src/my_m2dgr_bringup/scripts/m2dgr_gt_eval.py) 已将前两列换算为右手系 ENU `(E, N, H)` 并叠加 Velodyne 前向棱镜杆臂偏移后做固定尺度 `SE(3)`（`det=+1`）刚体对齐，完整逐帧数据见 [door_02_metrics.json](results/door_02_metrics.json) 与 [door_02_position_errors.csv](results/door_02_position_errors.csv)。
 
 ### 2. KITTI Odometry `07`（城市街区 695 m 闭环，115 s，1,101 帧 HDL-64E + 11,532 条 IMU）
 

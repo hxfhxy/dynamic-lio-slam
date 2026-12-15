@@ -1,6 +1,6 @@
 # m2dgr-lio-mapping
 
-把 `personal_nav2_robot` 里的感知 / 里程计 / 动态过滤 / 三维建图模块移植到 **SJTU-ViSYS M2DGR** 实车数据集上，用 ROS 2 bag 回放真实 Velodyne VLP-32C 点云、Handsfree A9 IMU 和官方 TUM 真值，验证**陀螺仪辅助松耦合 3D LiDAR-IMU 前端**、帧到局部子地图 GICP 配准、在线动静分离与去重影、三维稀疏体素建图和轨迹精度。
+把 `personal_nav2_robot` 里的感知 / 里程计 / 动态过滤 / 三维建图模块移植并且优化到 **SJTU-ViSYS M2DGR** 实车数据集上，用 ROS 2 bag 回放真实 Velodyne VLP-32C 点云、Handsfree A9 IMU 和官方 TUM 真值，验证**陀螺仪辅助松耦合 3D LiDAR-IMU 前端**、帧到局部子地图 GICP 配准、在线动静分离与去重影、三维稀疏体素建图和轨迹精度。
 
 
 ---

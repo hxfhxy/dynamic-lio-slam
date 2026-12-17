@@ -24,6 +24,7 @@ results/*
 !results/door_02_trajectory.png
 !results/door_02_metrics.json
 !results/door_02_position_errors.csv
+!results/kitti_07_loop_closure.png
 
 # 编辑器 / 系统文件
 .vscode/

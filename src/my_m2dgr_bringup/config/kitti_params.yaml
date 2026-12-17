@@ -102,3 +102,21 @@ cloud_mapper:
     publish_rate: 0.5
     remove_dynamic_voxels: true
     min_voxel_points: 2
+    # 城市街区 64 线大环路回环检测 + 6-DoF 位姿图优化 + 地图重建
+    enable_loop_closure: true
+    loop_min_keyframe_gap: 40
+    loop_min_travel_distance: 100.0
+    loop_cooldown_keyframes: 10
+    loop_search_radius_xy: 20.0
+    loop_submap_half_window: 5
+    loop_sc_max_range: 50.0
+    loop_sc_max_distance: 0.48
+    loop_sc_global_max_distance: 0.20
+    loop_enable_sc_global_recall: false
+    loop_gicp_voxel_leaf: 0.40
+    loop_gicp_max_correspondence_distance: 3.0
+    loop_verify_inlier_distance: 0.85
+    loop_min_inlier_ratio: 0.62
+    loop_max_fitness_rmse: 0.30
+    loop_huber_delta: 2.0
+    pgo_max_iterations: 25

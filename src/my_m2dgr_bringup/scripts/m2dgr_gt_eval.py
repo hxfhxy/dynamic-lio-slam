@@ -85,6 +85,9 @@ class M2DGRGroundTruthEvaluator(Node):
         self.gt_file = self.declare_parameter('gt_file', '').value
         self.output_traj = self.declare_parameter('output_traj', '').value
         odom_topic = self.declare_parameter('odom_topic', '/odom').value
+        slam_path_topic = self.declare_parameter('slam_path_topic', '/mapping/trajectory').value
+        b2l = self.declare_parameter('base_to_lidar_xyz', [0.27255, -0.00053, 0.72 + 0.17954]).value
+        self.base_to_lidar_xyz = np.asarray(b2l, dtype=np.float64)
         self.max_sync_diff = float(self.declare_parameter('max_sync_diff', 0.05).value)
         self.leica_offset = None
 
@@ -92,6 +95,7 @@ class M2DGRGroundTruthEvaluator(Node):
         self.gt_pos = np.zeros((0, 3))
         self.gt_local_pos = np.zeros((0, 3))
         self.est_records: list[tuple[float, float, float, float, float, float, float, float]] = []
+        self.slam_records: list[tuple[float, float, float, float, float, float, float, float]] = []
         self.matched_est: list[np.ndarray] = []
         self.matched_gt: list[np.ndarray] = []
         self.path_length = 0.0
@@ -133,6 +137,8 @@ class M2DGRGroundTruthEvaluator(Node):
                 self.get_logger().warn(f'GT file not found: {p}')
 
         self.odom_sub = self.create_subscription(Odometry, odom_topic, self._on_odom, 50)
+        self.slam_path_sub = self.create_subscription(
+            NavPath, slam_path_topic, self._on_slam_path, path_qos)
         self.timer = self.create_timer(3.0, self._report_and_flush)
 
     def _publish_gt_path(self):
@@ -202,17 +208,90 @@ class M2DGRGroundTruthEvaluator(Node):
                 self.matched_est.append(pos)
                 self.matched_gt.append(self.gt_local_pos[best_i])
 
+    def _on_slam_path(self, msg: NavPath):
+        records = []
+        for ps in msg.poses:
+            t = float(ps.header.stamp.sec) + float(ps.header.stamp.nanosec) * 1e-9
+            p = ps.pose.position
+            q = ps.pose.orientation
+            rot = quat_to_rot(q.x, q.y, q.z, q.w)
+            # /mapping/trajectory 为雷达系位姿 T_map_lidar，反算回底盘系 T_map_base 以与 /odom 及真值统一口径
+            base_pos = np.array([p.x, p.y, p.z], dtype=np.float64) - rot @ self.base_to_lidar_xyz
+            records.append((t, base_pos[0], base_pos[1], base_pos[2], q.x, q.y, q.z, q.w))
+        self.slam_records = records
+
+    def _eval_records(self, records):
+        if not self.gt_stamps or len(records) < 5:
+            return None
+        est_pts = []
+        gt_pts = []
+        for rec in records:
+            t = rec[0]
+            pos = np.array([rec[1], rec[2], rec[3]], dtype=np.float64)
+            rot = quat_to_rot(rec[4], rec[5], rec[6], rec[7])
+            idx = bisect.bisect_left(self.gt_stamps, t)
+            if self.leica_offset is not None:
+                if idx < len(self.gt_stamps) and self.gt_stamps[idx] == t:
+                    reference = self.gt_local_pos[idx]
+                elif 0 < idx < len(self.gt_stamps):
+                    gap = self.gt_stamps[idx] - self.gt_stamps[idx - 1]
+                    if not 0.0 < gap <= 0.5:
+                        continue
+                    alpha = (t - self.gt_stamps[idx - 1]) / gap
+                    reference = (1.0 - alpha) * self.gt_local_pos[idx - 1] + alpha * self.gt_local_pos[idx]
+                else:
+                    continue
+                est_pts.append(pos + rot @ self.leica_offset)
+                gt_pts.append(reference)
+            else:
+                best_i = -1
+                best_dt = self.max_sync_diff
+                for cand in (idx - 1, idx):
+                    if 0 <= cand < len(self.gt_stamps):
+                        dt = abs(self.gt_stamps[cand] - t)
+                        if dt < best_dt:
+                            best_dt = dt
+                            best_i = cand
+                if best_i >= 0:
+                    est_pts.append(pos)
+                    gt_pts.append(self.gt_local_pos[best_i])
+        if len(est_pts) < 5:
+            return None
+        est_arr = np.asarray(est_pts)
+        gt_arr = np.asarray(gt_pts)
+        rot, trans = fit_se3(est_arr, gt_arr)
+        diff = (rot @ est_arr.T).T + trans - gt_arr
+        err3 = np.linalg.norm(diff, axis=1)
+        err2 = np.linalg.norm(diff[:, :2], axis=1)
+        errz = np.abs(diff[:, 2])
+        return (
+            len(est_pts),
+            float(np.sqrt(np.mean(err3 ** 2))),
+            float(np.sqrt(np.mean(err2 ** 2))),
+            float(np.sqrt(np.mean(errz ** 2))),
+            float(np.max(err3)),
+        )
+
     def _save_traj(self):
-        if not self.output_traj or not self.est_records:
+        if not self.output_traj:
             return
         out = Path(self.output_traj).expanduser().resolve()
         out.parent.mkdir(parents=True, exist_ok=True)
-        with out.open('w', encoding='utf-8') as f:
-            for rec in self.est_records:
-                f.write(
-                    f'{rec[0]:.6f} {rec[1]:.6f} {rec[2]:.6f} {rec[3]:.6f} '
-                    f'{rec[4]:.6f} {rec[5]:.6f} {rec[6]:.6f} {rec[7]:.6f}\n'
-                )
+        if self.est_records:
+            with out.open('w', encoding='utf-8') as f:
+                for rec in self.est_records:
+                    f.write(
+                        f'{rec[0]:.6f} {rec[1]:.6f} {rec[2]:.6f} {rec[3]:.6f} '
+                        f'{rec[4]:.6f} {rec[5]:.6f} {rec[6]:.6f} {rec[7]:.6f}\n'
+                    )
+        if self.slam_records:
+            slam_out = out.with_name(out.stem + '_slam' + out.suffix)
+            with slam_out.open('w', encoding='utf-8') as f:
+                for rec in self.slam_records:
+                    f.write(
+                        f'{rec[0]:.6f} {rec[1]:.6f} {rec[2]:.6f} {rec[3]:.6f} '
+                        f'{rec[4]:.6f} {rec[5]:.6f} {rec[6]:.6f} {rec[7]:.6f}\n'
+                    )
 
     def _report_and_flush(self):
         self._save_traj()
@@ -221,9 +300,15 @@ class M2DGRGroundTruthEvaluator(Node):
         if len(self.matched_est) >= 5:
             ate3, ate2, max3 = umeyama_se3_ate(
                 np.asarray(self.matched_est), np.asarray(self.matched_gt))
+            slam_suffix = ''
+            slam_stats = self._eval_records(self.slam_records)
+            if slam_stats is not None:
+                sk, s3, s2, sz, smax = slam_stats
+                slam_suffix = f' || SLAM({sk} KFs) RMSE={s3:.3f}m (XY={s2:.3f}m, Z={sz:.3f}m, max={smax:.3f}m)'
             self.get_logger().info(
                 f'[M2DGR Eval] poses={len(self.est_records)} matched={len(self.matched_est)} '
-                f'dist={self.path_length:.2f}m | SE3 ATE RMSE={ate3:.3f}m (XY={ate2:.3f}m, max={max3:.3f}m)'
+                f'dist={self.path_length:.2f}m | Odom RMSE={ate3:.3f}m (XY={ate2:.3f}m, max={max3:.3f}m)'
+                f'{slam_suffix}'
             )
         elif self.est_records:
             self.get_logger().info(
@@ -237,9 +322,17 @@ class M2DGRGroundTruthEvaluator(Node):
             ate3, ate2, max3 = umeyama_se3_ate(
                 np.asarray(self.matched_est), np.asarray(self.matched_gt))
             print(
-                f'[M2DGR Eval Final] poses={len(self.est_records)} matched={len(self.matched_est)} '
+                f'[M2DGR Eval Final] (Open-Loop /odom) poses={len(self.est_records)} matched={len(self.matched_est)} '
                 f'dist={self.path_length:.2f}m | SE3 ATE RMSE={ate3:.3f}m (XY={ate2:.3f}m, '
                 f'max={max3:.3f}m)',
+                flush=True,
+            )
+        slam_stats = self._eval_records(self.slam_records)
+        if slam_stats is not None:
+            sk, s3, s2, sz, smax = slam_stats
+            print(
+                f'[M2DGR Eval Final] (Closed-Loop SLAM) kfs={sk} | '
+                f'SE3 ATE RMSE={s3:.3f}m (XY={s2:.3f}m, Z={sz:.3f}m, max={smax:.3f}m)',
                 flush=True,
             )
 

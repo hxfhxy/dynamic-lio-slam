@@ -6,16 +6,37 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
 endif()
 add_compile_options(-Wall -Wextra -Wpedantic)
 find_package(ament_cmake REQUIRED)
+find_package(Eigen3 REQUIRED)
+find_package(OpenMP)
 find_package(rclcpp REQUIRED)
 find_package(sensor_msgs REQUIRED)
 find_package(nav_msgs REQUIRED)
 find_package(geometry_msgs REQUIRED)
+find_package(visualization_msgs REQUIRED)
 find_package(tf2_eigen REQUIRED)
 find_package(pcl_conversions REQUIRED)
 find_package(my_nav2_interfaces REQUIRED)
 find_package(PCL REQUIRED COMPONENTS common io)
 find_package(yaml_cpp_vendor REQUIRED)
 find_package(yaml-cpp REQUIRED)
+
+# 复用 small_gicp v1.0.0（优先复用工作区已拉取的源码，免重复克隆）
+set(_cached_small_gicp "${CMAKE_CURRENT_SOURCE_DIR}/../../build/my_nav2_frontend/_deps/small_gicp-src")
+if(EXISTS "${_cached_small_gicp}/include/small_gicp/pcl/pcl_registration.hpp")
+  set(small_gicp_SOURCE_DIR "${_cached_small_gicp}")
+else()
+  include(FetchContent)
+  FetchContent_Declare(
+    small_gicp
+    GIT_REPOSITORY https://github.com/koide3/small_gicp.git
+    GIT_TAG v1.0.0
+    GIT_SHALLOW TRUE
+  )
+  FetchContent_GetProperties(small_gicp)
+  if(NOT small_gicp_POPULATED)
+    FetchContent_Populate(small_gicp)
+  endif()
+endif()
 
 # 相机 SDK（例如 MVS）可能通过 LD_LIBRARY_PATH 注入旧版 libusb，缺少
 # PCL IO 所需的 libusb_set_option。只给本包程序提供系统 USB 库优先路径，
@@ -32,13 +53,24 @@ function(use_system_usb target)
   set_property(TARGET ${target} APPEND PROPERTY INSTALL_RPATH "$ORIGIN/system_usb")
 endfunction()
 
-add_library(mapping_session STATIC src/mapping_session.cpp)
+add_library(mapping_session STATIC
+  src/pose_graph_optimizer.cpp
+  src/loop_closure_detector.cpp
+  src/mapping_session.cpp
+)
 target_include_directories(mapping_session PUBLIC include)
-target_include_directories(mapping_session SYSTEM PUBLIC ${PCL_INCLUDE_DIRS})
-target_link_libraries(mapping_session ${PCL_LIBRARIES} yaml-cpp)
+target_include_directories(mapping_session SYSTEM PUBLIC
+  ${PCL_INCLUDE_DIRS}
+  ${small_gicp_SOURCE_DIR}/include
+)
+target_link_libraries(mapping_session ${PCL_LIBRARIES} Eigen3::Eigen yaml-cpp)
+if(OpenMP_CXX_FOUND)
+  target_link_libraries(mapping_session OpenMP::OpenMP_CXX)
+endif()
+
 add_executable(cloud_mapper src/cloud_mapper.cpp)
 ament_target_dependencies(cloud_mapper rclcpp sensor_msgs nav_msgs geometry_msgs
-  tf2_eigen pcl_conversions my_nav2_interfaces)
+  visualization_msgs tf2_eigen pcl_conversions my_nav2_interfaces)
 target_link_libraries(cloud_mapper mapping_session)
 use_system_usb(cloud_mapper)
 install(TARGETS cloud_mapper DESTINATION lib/${PROJECT_NAME})
@@ -55,6 +87,12 @@ if(BUILD_TESTING)
   ament_add_gtest(test_mapping_session test/test_mapping_session.cpp)
   target_link_libraries(test_mapping_session mapping_session)
   use_system_usb(test_mapping_session)
+  ament_add_gtest(test_pose_graph_optimizer test/test_pose_graph_optimizer.cpp)
+  target_link_libraries(test_pose_graph_optimizer mapping_session)
+  use_system_usb(test_pose_graph_optimizer)
+  ament_add_gtest(test_loop_closure_detector test/test_loop_closure_detector.cpp)
+  target_link_libraries(test_loop_closure_detector mapping_session)
+  use_system_usb(test_loop_closure_detector)
   ament_add_test(mapping_roundtrip
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test/test_mapping_roundtrip.py
     GENERATE_RESULT_FOR_RETURN_CODE_ZERO TIMEOUT 120

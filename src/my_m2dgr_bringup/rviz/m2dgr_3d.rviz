@@ -104,6 +104,16 @@ Visualization Manager:
       Line Width: 0.06
       Pose Style: None
       Value: true
+    - Class: rviz_default_plugins/MarkerArray
+      Name: Loop Closure Edges
+      Enabled: true
+      Topic:
+        Value: /mapping/loop_edges
+        Depth: 1
+        Durability Policy: Transient Local
+        History Policy: Keep Last
+        Reliability Policy: Reliable
+      Value: true
     - Class: rviz_default_plugins/Path
       Name: M2DGR Ground Truth
       Enabled: true

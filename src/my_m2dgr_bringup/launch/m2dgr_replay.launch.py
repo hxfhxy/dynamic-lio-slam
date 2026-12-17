@@ -29,6 +29,7 @@ def _launch_setup(context):
     deskew_arg = LaunchConfiguration('deskew').perform(context).strip()
     deskew = _as_bool(deskew_arg) if deskew_arg else (not is_kitti)
     enable_dynamic_filter = _as_bool(LaunchConfiguration('dynamic_filter').perform(context))
+    enable_loop_closure = _as_bool(LaunchConfiguration('loop_closure').perform(context))
     use_rviz = _as_bool(LaunchConfiguration('rviz').perform(context))
     points_topic = LaunchConfiguration('points_topic').perform(context).strip() or '/velodyne_points'
     imu_topic_arg = LaunchConfiguration('imu_topic').perform(context).strip()
@@ -95,6 +96,7 @@ def _launch_setup(context):
                 {
                     'use_sim_time': True,
                     'archive_directory': archive_dir,
+                    'enable_loop_closure': enable_loop_closure,
                 },
             ],
             output='screen',
@@ -119,6 +121,10 @@ def _launch_setup(context):
         )
 
     if gt_file or output_traj:
+        base_to_lidar_xyz = (
+            [0.810544, -0.307054, 0.93 + 0.802724] if is_kitti
+            else [0.27255, -0.00053, 0.72 + 0.17954]
+        )
         actions.append(
             Node(
                 package='my_m2dgr_bringup',
@@ -130,6 +136,8 @@ def _launch_setup(context):
                         'gt_file': gt_file,
                         'output_traj': output_traj,
                         'odom_topic': '/odom',
+                        'slam_path_topic': '/mapping/trajectory',
+                        'base_to_lidar_xyz': base_to_lidar_xyz,
                     }
                 ],
                 output='screen',
@@ -181,6 +189,7 @@ def generate_launch_description():
         DeclareLaunchArgument('use_imu', default_value='true', description='Enable IMU rotation prediction'),
         DeclareLaunchArgument('deskew', default_value='', description='Enable per-point IMU motion deskewing (default: true for m2dgr, false for kitti)'),
         DeclareLaunchArgument('dynamic_filter', default_value='true', description='Enable source-level StaticDynamicFilter'),
+        DeclareLaunchArgument('loop_closure', default_value='true', description='Enable 3D loop closure + 6-DoF PGO + global map rebuild'),
         DeclareLaunchArgument('rviz', default_value='true', description='Launch RViz2 3D mapping view'),
         DeclareLaunchArgument('points_topic', default_value='/velodyne_points', description='Input 3D LiDAR PointCloud2 topic'),
         DeclareLaunchArgument('imu_topic', default_value='', description='Input IMU topic (default depends on dataset preset)'),

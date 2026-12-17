@@ -1,7 +1,7 @@
-# m2dgr-lio-mapping
+# dynamic-lio-slam
 
 <p align="center">
-  <strong>ROS 2 Humble · 陀螺仪辅助松耦合 3D LiDAR-IMU 里程计 · 源头动态去重影 · 稠密三维体素建图</strong>
+  <strong>ROS 2 Humble · 3D LiDAR-IMU 里程计 · 在线动态去重影 · 回环检测 &amp; 6-DoF 位姿图优化 · 稠密三维体素建图</strong>
 </p>
 
 <p align="center">
@@ -12,7 +12,7 @@
   <img src="https://img.shields.io/badge/License-MIT-green.svg" alt="MIT License" />
 </p>
 
-本项目将差速机器人仿真工程 [personal_nav2_robot](https://github.com/hxfhxy/personal_nav2_robot) 中的感知、里程计、动态过滤与三维建图模块移植并深度优化到实车数据集上，面向 **SJTU-ViSYS M2DGR**（Velodyne VLP-32C + Handsfree A9 150 Hz IMU）以及 **KITTI Odometry `07`**（Velodyne HDL-64E + 100 Hz OXTS IMU）实车回放，验证**6-DoF 帧到局部子地图 GICP 配准、IMU 逐点去畸变、三道防线在线动态去重影、稠密稀疏体素建图与 TUM 轨迹精度评测**。
+本项目将差速机器人仿真工程 [personal_nav2_robot](https://github.com/hxfhxy/personal_nav2_robot) 中的感知、里程计、动态过滤与三维建图模块移植并深度优化到实车数据集上，进一步补齐了**手写 6-DoF SE(3) 位姿图优化、Scan Context + GICP 几何验证回环检测与全局地图在线重建**，形成完整的 **3D LiDAR-IMU SLAM** 系统。已在 **SJTU-ViSYS M2DGR**（Velodyne VLP-32C + 150 Hz Handsfree IMU）与 **KITTI Odometry `07`**（Velodyne HDL-64E + 100 Hz OXTS IMU）实车序列上完成定量验证。
 
 > **声明**：本仓库为实车 **ROS 2 bag 离线回放工程**，不包含任何第三方原始 bag 或官方真值（`bags/`、`maps/`、`gt/*.txt` 已在 `.gitignore` 中忽略）。内置合成验证包支持克隆后免数据集一键跑通。
 
@@ -43,6 +43,10 @@
   1. **源头拦截**：`StaticDynamicFilter`（参考 [Dynablox](https://github.com/ethz-asl/dynablox) 3×3×3 腐蚀自由空间一致性 + 2D 网格聚类 + 多帧质心速度跟踪与折返记忆）实时输出 `/dynamic_clusters` 圆柱包络，前端在写入局部子图和建图关键帧前直接剥离动态点；
   2. **事后擦除**：`MappingSession` 在每帧关键帧融合后构建 `360×24` 球面深度图，对仅出现少数帧且随后被激光射线反复穿透的漏网残影体素执行在线删除；
   3. **飞点抑制**：`min_voxel_points: 2` 过滤仅被单次命中的孤立噪点，同时保证首帧不空白。
+- **手写 6-DoF 闭环后端与全局地图重建（零外部图优化依赖）**
+  - **回环检测**：2D XY 漂移有界半径召回（免疫垂向 Z 漂移）+ 手写 **Scan Context**（20×60 极坐标描述子，支持反向重访与 0~360° 偏航角初值）+ 候选帧 ±5 局部子图 `small_gicp` 精配准 + 欧氏内点率 / RMSE / 倾角三重门控；
+  - **6-DoF SE(3) 位姿图优化（PGO）**：纯 C++17 / Eigen 稀疏 Cholesky（`SimplicialLDLT`）+ Levenberg-Marquardt 阻尼 + **Huber 鲁棒核** + 事务式收敛/残差提交门控；
+  - **全局体素地图在线重建**：闭环优化后更新全部归档关键帧位姿与 `map → odom` 漂移补偿，重投影归档点云无缝合拢错层重影，并在 RViz 实时发布 `/mapping/loop_edges` 闭环连线。
 - **稠密稀疏体素建图与归档**
   - 按 `0.05 m`（M2DGR）/`0.15 m`（KITTI）累积体素质心，每帧关键帧以 `binary_compressed` PCD + `pose.yaml` 原子落盘归档（预留后端闭环重建接口），支持 `/mapping/save_map` 与 `/mapping/load_map` 异步快照服务。
 - **自动化 TUM 实时评测与消融实验**
@@ -124,8 +128,8 @@ pip install --user evo   # 可选
 - **编译**（首次编译由 CMake FetchContent 自动拉取 `small_gicp v1.0.0`，建议 Release 构建）：
 
 ```bash
-git clone https://github.com/hxfhxy/m2dgr-lio-mapping.git
-cd m2dgr-lio-mapping
+git clone https://github.com/hxfhxy/dynamic-lio-slam.git
+cd dynamic-lio-slam
 
 source /opt/ros/humble/setup.bash
 colcon build --cmake-args -DCMAKE_BUILD_TYPE=Release
@@ -191,6 +195,7 @@ python3 src/my_m2dgr_bringup/scripts/download_kitti_07_bag.py --bag-out bags/kit
 | `use_imu` | `true` | 使用 IMU 陀螺仪旋转预测 |
 | `deskew` | 按预设 | 逐点 IMU 去畸变（`m2dgr` 默认 `true`，`kitti` sync 包默认 `false`） |
 | `dynamic_filter` | `true` | 源头 `StaticDynamicFilter` 动静分离 |
+| `loop_closure` | `true` | 3D 回环检测 + 6-DoF 位姿图优化 + 全局体素地图重建 |
 | `rviz` | `true` | 是否启动 RViz2（`m2dgr_3d.rviz`，3D Orbit 视角） |
 | `points_topic` | `/velodyne_points` | 3D 点云输入话题 |
 | `imu_topic` | 按预设 | IMU 输入话题（`m2dgr` 为 `/handsfree/imu`，`kitti` 为 `/kitti/imu`） |
@@ -205,7 +210,7 @@ python3 src/my_m2dgr_bringup/scripts/download_kitti_07_bag.py --bag-out bags/kit
 - **三维地图归档**：`maps/<session>/`（含每帧 `keyframes/<id>/{cloud.pcd,pose.yaml}`）
 - **RViz 默认图层**（[m2dgr_3d.rviz](src/my_m2dgr_bringup/rviz/m2dgr_3d.rviz)）：
   - `/mapping/map`（1 px、Alpha 0.6、固定 `-0.4~6.5 m` Invert Rainbow 色带）
-  - `/mapping/trajectory`（0.06 m 白色估计轨迹）与 `/m2dgr/gt_path`（青绿色官方真值）
+  - `/mapping/trajectory`（0.06 m 白色估计轨迹）、`/mapping/loop_edges`（金黄/青色回环约束连线与节点）与 `/m2dgr/gt_path`（青绿色官方真值）
   - `/dynamic_points` 与 `/dynamic_markers`（橙色动态点与跟踪框），另可按需勾选 `/static_points`
 - **保存 PCD 快照**：
 
@@ -235,11 +240,16 @@ evo_ape tum gt/door_02.txt results/door_02_ros2_traj_est.txt -a -p
 
 ### 2. KITTI Odometry `07`（城市街区 695 m 闭环，115 s，1,101 帧 HDL-64E + 11,532 条 IMU）
 
-| 序列 | 匹配帧数 | GICP 未收敛 / 拒帧 | 轨迹长（GT 694.7 m） | SE(3) ATE RMSE（开环） | 回到起点闭环错位（开环） |
-|---|---:|---:|---:|---:|---:|
-| **`kitti_07`** | **1,101 / 1,101** | **0 / 0** | **693.46 m**（尺度误差 0.18%） | **3D 0.973 m**（XY 0.389 m / Z 0.892 m） | 3D 3.112 m（XY 1.074 m / Z -2.921 m） |
+<p align="center">
+  <img src="results/kitti_07_loop_closure.png" width="92%" alt="KITTI 07 Open-Loop vs Closed-Loop 3D SLAM" />
+</p>
 
-> 注：上述均为轨迹位置误差，不等同于地图几何误差。KITTI `07` 完整暴露了 700 m 级纯开环里程计的垂向累计漂移，将作为下一阶段加入回环检测与 6-DoF 位姿图优化（PGO）的对照基线。
+| 模式 | 3D ATE RMSE | XY RMSE | Z RMSE | 最大 3D 误差 | 起终点 3D 闭环错位（XY / dZ） | 回环触发 |
+|---|---:|---:|---:|---:|---:|---|
+| 开环 LIO（`/odom`，1,101 帧，0 拒帧） | 0.723 m | 0.402 m | 0.601 m | 1.302 m | 2.021 m（1.13 m / -1.68 m） | 无 |
+| **闭环 3D SLAM（PGO + 地图重建，382 KFs）** | **0.482 m** | 0.416 m | **0.243 m** | **0.963 m** | **5.3 cm（4.3 cm / -3.1 cm）** | **2 次真回环，0 误回环**（KF 365→3，KF 375→0 内点率 98.3% / RMSE 0.204 m） |
+
+> 注：上述均为轨迹位置误差，不等同于地图几何误差。开启闭环后，695 m 绕圈回到起点时的 2.02 m 错层直接收口 **38 倍至 5.3 cm**，整圈 Z 轴误差下降 **60%**，并在线重建 245 万稠密体素全局地图；同一套配置在无大闭环的 `door_02` 上保持 **0 误回环**。
 
 ---
 
@@ -251,16 +261,16 @@ colcon test --packages-select my_nav2_frontend my_nav2_mapping my_nav2_costmap -
 colcon test-result --verbose
 ```
 
-覆盖 GICP 帧间/子图配准与跳变拒绝、陀螺仪分段积分与缺测回退、三维体素融合/球面可见性动态清理/孤立飞点过滤/快照往返、`StaticDynamicFilter` 自由空间一致性与跟踪回归。
+共 **42 项测试**，覆盖 GICP 帧间/子图配准与跳变拒绝、陀螺仪分段积分与缺测回退、SE(3) 李代数雅可比/大闭环 PGO/Huber 抗误回环、Scan Context 旋转恢复与垂向漂移下 GICP 回环验证、三维体素融合/球面可见性动态清理/孤立飞点过滤/快照往返，以及 `StaticDynamicFilter` 自由空间一致性与跟踪回归。
 
 ---
 
-## 已知限制与后续计划
+## 已知限制
 
 - 当前为 **rosbag 离线回放**，不含实车闭环控制；
 - 前端为**陀螺仪辅助松耦合**（旋转预测 + 逐点去畸变），不做加速度预积分；
-- **暂无回环检测与位姿图后端（PGO）**：长距离大环路（如 700 m KITTI `07`）会累积垂向与水平漂移；关键帧原始点云与位姿已按序号归档，后续计划接入 **Scan Context / 半径召回 + GICP 几何验证 + 6-DoF PGO + 全局地图重建**；
-- 在线去重影覆盖常见移动行人/车辆，长期停放后移走的物体或无回环重影仍需离线清理或后端优化。
+- 回环检测默认在 2D XY 漂移有界半径内结合 Scan Context 与 GICP 精验，可免疫垂向 Z 漂移和反向重访；若面对极端长距离（数公里级）百米水平漂移，仍需结合全局视觉/语义描述子或 GNSS 先验；
+- 在线去重影覆盖常见移动行人/车辆，长期停放后移走的物体仍需离线清理。
 
 ---
 

@@ -93,13 +93,18 @@ size_t MappingSession::Hash::operator()(const Index & index) const
 }
 
 MappingSession::MappingSession(std::string frame, double leaf, size_t max_voxels,
-  const fs::path & archive_directory, bool remove_dynamic_voxels, uint64_t min_voxel_points)
+  const fs::path & archive_directory, bool remove_dynamic_voxels, uint64_t min_voxel_points,
+  bool enable_loop_closure, LoopClosureConfig loop_config, PoseGraphOptions pgo_options)
 : frame_(std::move(frame)), voxel_leaf_(leaf), max_voxels_(max_voxels),
   remove_dynamic_voxels_(remove_dynamic_voxels),
-  min_voxel_points_(std::max<uint64_t>(1, min_voxel_points))
+  min_voxel_points_(std::max<uint64_t>(1, min_voxel_points)),
+  pgo_options_(pgo_options)
 {
   if (frame_.empty() || !std::isfinite(leaf) || leaf <= 0 || max_voxels == 0) {
     throw std::invalid_argument("Invalid map frame, voxel size or capacity");
+  }
+  if (enable_loop_closure) {
+    loop_detector_ = std::make_unique<LoopClosureDetector>(std::move(loop_config));
   }
   if (archive_directory.empty()) {
     directory_ = temporaryDirectory(fs::temp_directory_path(), "my_nav2_mapping_");
@@ -128,9 +133,12 @@ void MappingSession::add(const Keyframe & frame)
     frame.sensor_frame != keyframes_.back().sensor_frame)))
   {throw std::invalid_argument("Keyframes must start at id 0, be consecutive, finite and time ordered");}
 
+  const Eigen::Isometry3d raw_pose = frame.pose;
+  const Eigen::Isometry3d mapped_pose = map_from_odom_ * raw_pose;
+
   Voxels incoming;
   for (const auto & point : *frame.cloud) {
-    const Eigen::Vector3d world = frame.pose * Eigen::Vector3d(point.x, point.y, point.z);
+    const Eigen::Vector3d world = mapped_pose * Eigen::Vector3d(point.x, point.y, point.z);
     const Eigen::Vector3d index = (world / voxel_leaf_).array().floor();
     if (!world.allFinite() || !index.allFinite() || (index.array().abs() > 1e12).any()) {
       throw std::invalid_argument("Non-finite or out-of-range map point");
@@ -148,7 +156,7 @@ void MappingSession::add(const Keyframe & frame)
 
   const auto final = directory_ / "keyframes" / name(frame.id);
   const auto staging = temporaryDirectory(directory_ / "keyframes", ".frame_");
-  ArchivedKeyframe record{frame.id, frame.stamp_ns, frame.sensor_frame, frame.pose, final};
+  ArchivedKeyframe record{frame.id, frame.stamp_ns, frame.sensor_frame, mapped_pose, final};
   try {
     if (pcl::io::savePCDFileBinaryCompressed((staging / "cloud.pcd").string(), *frame.cloud) != 0) {
       throw std::runtime_error("Cannot archive keyframe cloud");
@@ -214,13 +222,13 @@ void MappingSession::add(const Keyframe & frame)
       use_sensor_ground = true;
     }
 
-    const Eigen::Vector3d sensor_pos = frame.pose.translation();
+    const Eigen::Vector3d sensor_pos = mapped_pose.translation();
     const int64_t sx = static_cast<int64_t>(std::floor(sensor_pos.x() / voxel_leaf_));
     const int64_t sy = static_cast<int64_t>(std::floor(sensor_pos.y() / voxel_leaf_));
     const int64_t sz = static_cast<int64_t>(std::floor(sensor_pos.z() / voxel_leaf_));
     const int64_t clear_cells = static_cast<int64_t>(std::ceil(kClearMaxRange / voxel_leaf_)) + 2;
 
-    const Eigen::Isometry3d sensor_from_world = frame.pose.inverse();
+    const Eigen::Isometry3d sensor_from_world = mapped_pose.inverse();
     const bool allow_sky_clear = frame.cloud->size() >= 100;
     for (auto it = voxels_.begin(); it != voxels_.end(); ) {
       if (it->second.keyframe_hits >= 4 ||
@@ -274,7 +282,154 @@ void MappingSession::add(const Keyframe & frame)
       ++it;
     }
   }
+
+  const double cum_dist = raw_odom_poses_.empty() ? 0.0 :
+    cumulative_distances_.back() + (raw_pose.translation() - raw_odom_poses_.back().translation()).norm();
+  raw_odom_poses_.push_back(raw_pose);
+  cumulative_distances_.push_back(cum_dist);
   keyframes_.push_back(std::move(record));
+
+  if (loop_detector_) {
+    loop_detector_->addKeyframe(*frame.cloud);
+    std::vector<Eigen::Isometry3d> cur_poses;
+    cur_poses.reserve(keyframes_.size());
+    for (const auto & kf : keyframes_) {cur_poses.push_back(kf.pose);}
+    if (const auto match = loop_detector_->detect(keyframes_.size() - 1, cur_poses, cumulative_distances_)) {
+      optimizeAndRebuild(*match);
+    }
+  }
+}
+
+std::optional<LoopClosureEvent> MappingSession::consumeLastLoopEvent()
+{
+  auto ev = last_loop_event_;
+  last_loop_event_.reset();
+  return ev;
+}
+
+void MappingSession::optimizeAndRebuild(const LoopMatch & match)
+{
+  const size_t n = keyframes_.size();
+  if (match.from_id >= n || match.to_id >= n || match.from_id >= match.to_id) {return;}
+
+  // 前置一致性门控：校验新回环隐含的位移修正符合该段回路长度的物理漂移上限
+  const double loop_travel =
+    std::max(1.0, cumulative_distances_[match.to_id] - cumulative_distances_[match.from_id]);
+  const Eigen::Isometry3d pred_to = keyframes_[match.from_id].pose * match.relative_pose;
+  const Eigen::Vector3d innov = pred_to.translation() - keyframes_[match.to_id].pose.translation();
+  const double max_xy_innov = std::max(8.0, 0.08 * loop_travel);
+  const double max_z_innov = std::max(6.0, 0.06 * loop_travel);
+  if (innov.head<2>().norm() > max_xy_innov || std::abs(innov.z()) > max_z_innov) {
+    return;
+  }
+
+  auto trial_loops = loop_closures_;
+  trial_loops.push_back(match);
+
+  std::vector<Eigen::Isometry3d> poses(n);
+  for (size_t i = 0; i < n; ++i) {poses[i] = keyframes_[i].pose;}
+
+  std::vector<PoseGraphEdge> edges;
+  edges.reserve((n > 0 ? n - 1 : 0) + trial_loops.size());
+
+  // 里程计边信息矩阵：平移标准差约 5 cm（Z 稍弱），旋转标准差约 1 deg
+  Matrix6d odom_info = Matrix6d::Zero();
+  odom_info(0, 0) = 400.0;
+  odom_info(1, 1) = 400.0;
+  odom_info(2, 2) = 250.0;
+  odom_info(3, 3) = 3200.0;
+  odom_info(4, 4) = 3200.0;
+  odom_info(5, 5) = 3200.0;
+  for (size_t i = 1; i < n; ++i) {
+    edges.push_back(PoseGraphEdge{
+      i - 1, i, raw_odom_poses_[i - 1].inverse() * raw_odom_poses_[i], odom_info, false});
+  }
+
+  for (const auto & lc : trial_loops) {
+    const double sigma_t = std::clamp(lc.fitness_rmse, 0.06, 0.25);
+    const double w_t = 1.0 / (sigma_t * sigma_t);
+    Matrix6d loop_info = Matrix6d::Zero();
+    loop_info(0, 0) = w_t;
+    loop_info(1, 1) = w_t;
+    loop_info(2, 2) = w_t;
+    loop_info(3, 3) = 2000.0;
+    loop_info(4, 4) = 2000.0;
+    loop_info(5, 5) = 2000.0;
+    edges.push_back(PoseGraphEdge{lc.from_id, lc.to_id, lc.relative_pose, loop_info, true});
+  }
+
+  const auto pgo_res = PoseGraphOptimizer::optimize(poses, edges, pgo_options_);
+  // 事务式提交门控：未收敛、修正超限或优化后回环残差过大时安全丢弃，绝不污染全局地图
+  const Eigen::Isometry3d post_err =
+    match.relative_pose.inverse() * poses[match.from_id].inverse() * poses[match.to_id];
+  const double post_trans_res = post_err.translation().norm();
+  const double max_allowed_corr = std::max(12.0, 0.10 * loop_travel);
+  if ((!pgo_res.converged && pgo_res.final_cost > pgo_res.initial_cost * 0.5) ||
+    pgo_res.max_pose_correction_m > max_allowed_corr ||
+    post_trans_res > 1.2)
+  {
+    return;
+  }
+
+  loop_closures_ = std::move(trial_loops);
+  for (size_t i = 0; i < n; ++i) {
+    keyframes_[i].pose = poses[i];
+    writeYaml(keyframes_[i].directory / "pose.yaml", recordYaml(keyframes_[i], frame_));
+  }
+  map_from_odom_ = poses.back() * raw_odom_poses_.back().inverse();
+
+  rebuildVoxelMap();
+
+  last_loop_event_ = LoopClosureEvent{
+    loop_closures_.size(),
+    match.from_id,
+    match.to_id,
+    match.sc_distance,
+    match.inlier_ratio,
+    match.fitness_rmse,
+    pgo_res.iterations,
+    pgo_res.converged,
+    pgo_res.max_pose_correction_m,
+    voxels_.size(),
+  };
+}
+
+void MappingSession::rebuildVoxelMap()
+{
+  Voxels rebuilt;
+  rebuilt.reserve(std::min(max_voxels_, voxels_.size() + 4096));
+  const double inv_leaf = 1.0 / voxel_leaf_;
+  Cloud kf_cloud;
+  for (const auto & kf : keyframes_) {
+    kf_cloud.clear();
+    if (pcl::io::loadPCDFile((kf.directory / "cloud.pcd").string(), kf_cloud) != 0) {
+      continue;
+    }
+    const Eigen::Matrix3d R = kf.pose.linear();
+    const Eigen::Vector3d t = kf.pose.translation();
+    for (const auto & pt : kf_cloud.points) {
+      const Eigen::Vector3d world = R * Eigen::Vector3d(pt.x, pt.y, pt.z) + t;
+      if (!world.allFinite()) {continue;}
+      const Index idx{
+        static_cast<int64_t>(std::floor(world.x() * inv_leaf)),
+        static_cast<int64_t>(std::floor(world.y() * inv_leaf)),
+        static_cast<int64_t>(std::floor(world.z() * inv_leaf)),
+      };
+      auto it = rebuilt.find(idx);
+      if (it == rebuilt.end()) {
+        if (rebuilt.size() >= max_voxels_) {continue;}
+        Cell cell;
+        cell.sum = world;
+        cell.count = 1;
+        cell.keyframe_hits = 1;
+        rebuilt.emplace(idx, cell);
+      } else {
+        it->second.sum += world;
+        ++it->second.count;
+      }
+    }
+  }
+  voxels_ = std::move(rebuilt);
 }
 
 MapData MappingSession::data() const

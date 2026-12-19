@@ -35,6 +35,7 @@ public:
   };
 
   explicit KeyframeSubmap(const Config & config);
+  bool needsKeyframe(const Eigen::Isometry3d & pose, int64_t stamp_ns) const;
   bool addIfNeeded(
     const Cloud::ConstPtr & cloud, const Eigen::Isometry3d & pose, int64_t stamp_ns);
   Cloud::ConstPtr target(const Eigen::Vector3d & position);

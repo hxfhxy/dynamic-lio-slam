@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # 一键启动 M2DGR 实车 3D LiDAR-IMU SLAM + 源头动静分离 + 3D 建图 + TUM 精度评测
 # 用法：
-#   ./run_m2dgr.sh                                          # 优先回放 door_02_ros2 和配套真值
+#   ./run_m2dgr.sh                                          # 优先回放 gate_01_ros2 和配套 RTK/INS 真值
 #   ./run_m2dgr.sh bags/gate_01_ros2                        # 回放你转换好的 M2DGR ROS 2 bag
 #   ./run_m2dgr.sh bags/gate_01_ros2 gt/gate_01.txt         # 同时叠加官方 TUM 真值并实时输出 ATE RMSE
 #   ./run_m2dgr.sh bags/hall_01_ros2 gt/hall_01.txt planar:=true rate:=1.5
+#   ./run_m2dgr.sh bags/gate_01_ros2 load_path:=maps/gate_01_ros2 frontend:=ieskf
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -23,7 +24,9 @@ source "${ROOT_DIR}/install/setup.bash"
 set -u
 
 BAG_PATH="${ROOT_DIR}/bags/m2dgr_smoke_test"
-if [[ -f "${ROOT_DIR}/bags/door_02_ros2/metadata.yaml" ]]; then
+if [[ -f "${ROOT_DIR}/bags/gate_01_ros2/metadata.yaml" ]]; then
+  BAG_PATH="${ROOT_DIR}/bags/gate_01_ros2"
+elif [[ -f "${ROOT_DIR}/bags/door_02_ros2/metadata.yaml" ]]; then
   BAG_PATH="${ROOT_DIR}/bags/door_02_ros2"
 fi
 GT_PATH=""
@@ -86,11 +89,12 @@ fi
 echo "[M2DGR] Bag       : ${BAG_PATH}"
 echo "[M2DGR] TUM GT    : ${GT_PATH:-<未指定>}"
 echo "[M2DGR] Out Traj  : ${OUT_TRAJ}"
-echo "[M2DGR] 3D Archive: ${ARCHIVE_DIR}"
+echo "[M2DGR] Archive (mapping only): ${ARCHIVE_DIR}"
 
 exec ros2 launch my_m2dgr_bringup m2dgr_replay.launch.py \
   "${DATASET_ARG[@]}" \
   "bag:=${BAG_PATH}" \
+  "config_dir:=${ROOT_DIR}/src/my_m2dgr_bringup/config" \
   ${GT_PATH:+"gt_file:=${GT_PATH}"} \
   "output_traj:=${OUT_TRAJ}" \
   "archive_dir:=${ARCHIVE_DIR}" \

@@ -1,0 +1,14 @@
+# gate_01 IESKF 专用预设（2026-12-19 全序列调参）
+# 启动层仅在 gate_01_ros2 + IESKF 且未显式传入 params_file 时加载本文件。
+# 50 个 IMU 样本适合该序列较短的静止起步；其余参数继承 m2dgr_params.yaml。
+# 配准范围和残差筛选、关键帧历史容量与局部子地图范围来自全程评测。
+gicp_frontend:
+  ros__parameters:
+    max_registration_range: 35.0
+    lio_max_residual: 0.1
+    lio_neighbor_radius: 1.0
+    keyframe_max_count: 400
+    submap_max_keyframes: 12
+    submap_radius: 15.0
+    imu_bias_samples: 50
+    lio_init_samples: 50

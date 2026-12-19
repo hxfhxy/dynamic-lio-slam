@@ -1,10 +1,15 @@
 """Standalone launch file for replaying M2DGR real-vehicle bags with GICP + IMU + Dynamic Filter + 3D Mapper."""
 
+import math
 from pathlib import Path
 
+import yaml
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, ExecuteProcess, OpaqueFunction, TimerAction
+from launch.actions import (
+    DeclareLaunchArgument, ExecuteProcess, OpaqueFunction, RegisterEventHandler, Shutdown, TimerAction,
+)
+from launch.event_handlers import OnProcessExit
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 
@@ -17,12 +22,36 @@ def _launch_setup(context):
     share = Path(get_package_share_directory('my_m2dgr_bringup'))
     dataset = LaunchConfiguration('dataset').perform(context).strip().lower() or 'm2dgr'
     is_kitti = dataset == 'kitti'
-    default_params = share / ('config/kitti_params.yaml' if is_kitti else 'config/m2dgr_params.yaml')
-    params_file = LaunchConfiguration('params_file').perform(context) or str(default_params)
+    frontend = LaunchConfiguration('frontend').perform(context).strip().lower()
+    if frontend not in ('', 'gicp', 'ieskf'):
+        raise ValueError('frontend must be gicp or ieskf')
+    config_dir = Path(LaunchConfiguration('config_dir').perform(context) or share / 'config')
+    default_params = config_dir / ('kitti_params.yaml' if is_kitti else 'm2dgr_params.yaml')
+    params_override = LaunchConfiguration('params_file').perform(context).strip()
+    params_file = params_override or str(default_params)
     bag_path = LaunchConfiguration('bag').perform(context).strip()
+    frontend_params = [params_file]
+    if not params_override and not is_kitti and Path(bag_path).name == 'gate_01_ros2':
+        selected_frontend = frontend
+        if not selected_frontend:
+            selected_frontend = yaml.safe_load(default_params.read_text())[
+                'gicp_frontend']['ros__parameters'].get('frontend', 'gicp')
+        if selected_frontend == 'ieskf':
+            frontend_params.append(str(config_dir / 'gate_01_ieskf.yaml'))
     gt_file = LaunchConfiguration('gt_file').perform(context).strip()
     output_traj = LaunchConfiguration('output_traj').perform(context).strip()
     archive_dir = LaunchConfiguration('archive_dir').perform(context).strip()
+    reference = LaunchConfiguration('load_path').perform(context).strip()
+    if not reference:
+        reference = yaml.safe_load(Path(params_file).read_text()).get(
+            'cloud_mapper', {}).get('ros__parameters', {}).get('load_path', '')
+    if reference:
+        reference = str(Path(reference).expanduser().resolve())
+        if not Path(reference).exists():
+            raise ValueError(f'Historical map does not exist: {reference}')
+    start_offset = float(LaunchConfiguration('start_offset').perform(context))
+    if not math.isfinite(start_offset) or start_offset < 0:
+        raise ValueError('start_offset must be finite and nonnegative')
     rate = LaunchConfiguration('rate').perform(context).strip() or '1.0'
     planar = _as_bool(LaunchConfiguration('planar').perform(context))
     use_imu = _as_bool(LaunchConfiguration('use_imu').perform(context))
@@ -74,12 +103,12 @@ def _launch_setup(context):
             package='my_nav2_frontend',
             executable='gicp_frontend',
             name='gicp_frontend',
-            parameters=[
-                params_file,
+            parameters=frontend_params + [
                 {
                     'use_sim_time': True,
                     'points_topic': points_topic,
                     'imu_topic': imu_topic,
+                    **({'frontend': frontend} if frontend else {}),
                     'use_imu': use_imu,
                     'deskew_points': deskew,
                     'planar_motion_constraint': planar,
@@ -91,12 +120,17 @@ def _launch_setup(context):
             package='my_nav2_mapping',
             executable='cloud_mapper',
             name='cloud_mapper',
+            on_exit=Shutdown(reason='Map server stopped'),
             parameters=[
                 params_file,
                 {
                     'use_sim_time': True,
                     'archive_directory': archive_dir,
-                    'enable_loop_closure': enable_loop_closure,
+                    'map_frame': 'map',
+                    'odom_frame': 'odom',
+                    'localize_on_load': True,
+                    'load_path': reference,
+                    'enable_loop_closure': enable_loop_closure and not reference,
                 },
             ],
             output='screen',
@@ -137,7 +171,11 @@ def _launch_setup(context):
                         'output_traj': output_traj,
                         'odom_topic': '/odom',
                         'slam_path_topic': '/mapping/trajectory',
+                        'localization_mode': bool(reference),
                         'base_to_lidar_xyz': base_to_lidar_xyz,
+                        'rtk_reference': LaunchConfiguration('rtk_reference').perform(context),
+                        'gt_diagnostic_offset_sec': float(
+                            LaunchConfiguration('gt_diagnostic_offset_sec').perform(context)),
                     }
                 ],
                 output='screen',
@@ -158,20 +196,24 @@ def _launch_setup(context):
 
     if bag_path:
         bag_resolved = str(Path(bag_path).expanduser().resolve())
-        actions.append(
-            TimerAction(
-                period=2.0,
-                actions=[
-                    ExecuteProcess(
-                        cmd=[
-                            'ros2', 'bag', 'play', bag_resolved,
-                            '--clock', '--rate', rate, '--delay', '1.0',
-                        ],
-                        output='screen',
-                    )
-                ],
-            )
-        )
+        play = ExecuteProcess(cmd=[
+            'ros2', 'bag', 'play', bag_resolved, '--clock', '--rate', rate, '--delay', '1.0',
+            '--start-offset', str(start_offset),
+        ], output='screen')
+        if reference:
+            # Indexing a full archive can outlast a fixed launch delay. Wait for the
+            # latched readiness message before consuming even the first LiDAR scan.
+            ready = ExecuteProcess(cmd=[
+                'ros2', 'topic', 'echo', '/localization/status', 'std_msgs/msg/String',
+                '--once', '--qos-durability', 'transient_local', '--qos-reliability', 'reliable',
+            ], output='screen')
+            actions.append(RegisterEventHandler(OnProcessExit(
+                target_action=ready, on_exit=lambda event, ctx: (
+                    [play] if event.returncode == 0 and not ctx.is_shutdown else
+                    [Shutdown(reason='Localization readiness check failed')]))))
+            actions.append(ready)
+        else:
+            actions.append(TimerAction(period=2.0, actions=[play]))
 
     return actions
 
@@ -179,11 +221,21 @@ def _launch_setup(context):
 def generate_launch_description():
     return LaunchDescription([
         DeclareLaunchArgument('dataset', default_value='m2dgr', description='Dataset preset: m2dgr or kitti'),
+        DeclareLaunchArgument('frontend', default_value='', description='gicp or ieskf, default from YAML'),
         DeclareLaunchArgument('bag', default_value='', description='Path to ROS 2 bag directory to replay'),
         DeclareLaunchArgument('gt_file', default_value='', description='Optional TUM ground-truth .txt file'),
+        DeclareLaunchArgument('rtk_reference', default_value='xsens_imu',
+                              description='RTK/INS position origin: xsens_imu or gnss_antenna'),
+        DeclareLaunchArgument('gt_diagnostic_offset_sec', default_value='0.0',
+                              description='Additional timing diagnostic querying GT at odom time + offset (seconds)'),
         DeclareLaunchArgument('output_traj', default_value='', description='Optional output path to save TUM trajectory'),
         DeclareLaunchArgument('archive_dir', default_value='', description='Optional directory for 3D map archives'),
-        DeclareLaunchArgument('params_file', default_value='', description='Override YAML params file'),
+        DeclareLaunchArgument('config_dir', default_value='', description='Source YAML directory for run_m2dgr.sh'),
+        DeclareLaunchArgument('load_path', default_value='',
+                              description='Read-only localization against an archive, snapshot or PCD'),
+        DeclareLaunchArgument('start_offset', default_value='0.0', description='Start playback this many seconds into the bag'),
+        DeclareLaunchArgument('params_file', default_value='',
+                              description='Explicit YAML params file; bypasses automatic gate_01 IESKF preset'),
         DeclareLaunchArgument('rate', default_value='1.0', description='Bag playback rate multiplier'),
         DeclareLaunchArgument('planar', default_value='false', description='Enforce SE(2) planar motion (true for flat indoor halls)'),
         DeclareLaunchArgument('use_imu', default_value='true', description='Enable IMU rotation prediction'),

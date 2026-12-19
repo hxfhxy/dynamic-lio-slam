@@ -25,10 +25,9 @@ KeyframeSubmap::KeyframeSubmap(const Config & config)
   }
 }
 
-bool KeyframeSubmap::addIfNeeded(
-  const Cloud::ConstPtr & cloud, const Eigen::Isometry3d & pose, int64_t stamp_ns)
+bool KeyframeSubmap::needsKeyframe(const Eigen::Isometry3d & pose, int64_t stamp_ns) const
 {
-  if (!cloud || cloud->empty() || !pose.matrix().allFinite()) {
+  if (!pose.matrix().allFinite()) {
     return false;
   }
   if (!keyframes_.empty()) {
@@ -42,6 +41,13 @@ bool KeyframeSubmap::addIfNeeded(
       return false;
     }
   }
+  return true;
+}
+
+bool KeyframeSubmap::addIfNeeded(
+  const Cloud::ConstPtr & cloud, const Eigen::Isometry3d & pose, int64_t stamp_ns)
+{
+  if (!cloud || cloud->empty() || !needsKeyframe(pose, stamp_ns)) {return false;}
   keyframes_.push_back(Keyframe{next_id_++, cloud, pose, stamp_ns});
   while (keyframes_.size() > config_.max_keyframes) {
     keyframes_.pop_front();

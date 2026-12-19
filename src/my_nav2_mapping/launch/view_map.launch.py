@@ -47,13 +47,16 @@ def _view_setup(context):
     if not path.exists():
         raise RuntimeError(f'{config}: map path does not exist: {path}')
     if path.is_dir():
-        with (path / 'metadata.yaml').open(encoding='utf-8') as stream:
+        metadata = path / 'metadata.yaml'
+        if not metadata.exists():
+            metadata = path / 'session.yaml'
+        with metadata.open(encoding='utf-8') as stream:
             frame = yaml.safe_load(stream)['frame_id']
     actions = [
         SetEnvironmentVariable('ROS_LOCALHOST_ONLY', '1' if local_only else '0'),
         Node(package='my_nav2_mapping', executable='cloud_mapper', name='cloud_mapper',
              parameters=[{'load_path': str(path), 'map_frame': ParameterValue(frame, value_type=str),
-                          'use_sim_time': False}],
+                          'localize_on_load': False, 'max_voxels': 5000000, 'use_sim_time': False}],
              output='screen'),
     ]
     if rviz:

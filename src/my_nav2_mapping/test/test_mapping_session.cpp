@@ -112,6 +112,21 @@ TEST_F(MappingTest, ArchiveWriteFailureLeavesMapAndHistoryUnchanged)
   EXPECT_EQ(session.keyframes().size(), 1u);
 }
 
+TEST_F(MappingTest, ReadOnlyArchiveLoadValidatesContiguousRecords)
+{
+  MappingSession session("odom", .1, 1000, directory / "archive");
+  session.add(frame(0));
+  session.add(frame(1, 0.5));
+  auto loaded = loadMap(session.directory(), "map", 1000);
+  ASSERT_EQ(loaded.keyframes.size(), 2u);
+  ASSERT_EQ(loaded.cloud->size(), 2u);
+  EXPECT_EQ(loaded.frame, "odom");
+  EXPECT_FALSE(fs::exists(session.directory() / "map.pcd"));
+  EXPECT_THROW(loadMap(session.directory(), "map", 1), std::runtime_error);
+  fs::rename(session.keyframes().back().directory, session.directory() / "keyframes/000000000003");
+  EXPECT_ANY_THROW(loadMap(session.directory(), "map", 1000));
+}
+
 TEST_F(MappingTest, RemovesDynamicObstacleVoxelsSeenThroughByLaterKeyframes)
 {
   MappingSession session("odom", 0.1, 10000, directory / "live", /*remove_dynamic_voxels=*/true);

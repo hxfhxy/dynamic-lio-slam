@@ -95,7 +95,8 @@ public:
   size_t size() const {return descriptors_.size();}
   const LoopClosureConfig & config() const {return config_;}
 
-private:
+  // Shared, read-only registration primitives for localization against a frozen archive.
+  const ScanContextDescriptor & descriptor(size_t index) const {return descriptors_.at(index);}
   using Cloud = pcl::PointCloud<pcl::PointXYZ>;
 
   static Cloud::Ptr voxelDownsample(const Cloud & input, double leaf);
@@ -112,6 +113,7 @@ private:
     double & inlier_ratio,
     double & fitness_rmse) const;
 
+private:
   LoopClosureConfig config_;
   std::vector<ScanContextDescriptor> descriptors_;
   std::vector<Cloud::Ptr> cached_clouds_;

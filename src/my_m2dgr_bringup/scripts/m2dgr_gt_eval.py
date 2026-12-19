@@ -11,6 +11,7 @@ from geometry_msgs.msg import PoseStamped
 from nav_msgs.msg import Odometry, Path as NavPath
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+from std_msgs.msg import String
 
 
 def quat_to_rot(qx: float, qy: float, qz: float, qw: float) -> np.ndarray:
@@ -39,6 +40,28 @@ def fit_se3(est: np.ndarray, gt: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     rot = u @ d @ vt
     trans = mu_g - rot @ mu_e
     return rot, trans
+
+
+def ecef_to_enu(positions: np.ndarray) -> np.ndarray:
+    """Convert WGS84 ECEF positions to local east, north, up at the first fix."""
+    origin = positions[0]
+    x, y, z = origin
+    radius = math.hypot(x, y)
+    lon = math.atan2(y, x)
+    a = 6378137.0
+    eccentricity_squared = 6.6943799901413165e-3
+    lat = math.atan2(z, radius * (1.0 - eccentricity_squared))
+    for _ in range(10):
+        normal_radius = a / math.sqrt(1.0 - eccentricity_squared * math.sin(lat)**2)
+        lat = math.atan2(z + eccentricity_squared * normal_radius * math.sin(lat), radius)
+    slon, clon = math.sin(lon), math.cos(lon)
+    slat, clat = math.sin(lat), math.cos(lat)
+    enu_from_ecef = np.array([
+        [-slon, clon, 0],
+        [-slat * clon, -slat * slon, clat],
+        [clat * clon, clat * slon, slat],
+    ])
+    return (positions - origin) @ enu_from_ecef.T
 
 
 def umeyama_se3_ate(est: np.ndarray, gt: np.ndarray) -> tuple[float, float, float]:
@@ -84,12 +107,26 @@ class M2DGRGroundTruthEvaluator(Node):
         super().__init__('m2dgr_gt_eval')
         self.gt_file = self.declare_parameter('gt_file', '').value
         self.output_traj = self.declare_parameter('output_traj', '').value
+        self.localizing = self.declare_parameter('localization_mode', False).value
+        self.map_records = []
         odom_topic = self.declare_parameter('odom_topic', '/odom').value
         slam_path_topic = self.declare_parameter('slam_path_topic', '/mapping/trajectory').value
         b2l = self.declare_parameter('base_to_lidar_xyz', [0.27255, -0.00053, 0.72 + 0.17954]).value
         self.base_to_lidar_xyz = np.asarray(b2l, dtype=np.float64)
         self.max_sync_diff = float(self.declare_parameter('max_sync_diff', 0.05).value)
-        self.leica_offset = None
+        self.gt_diagnostic_offset_sec = float(
+            self.declare_parameter('gt_diagnostic_offset_sec', 0.0).value)
+        if not math.isfinite(self.gt_diagnostic_offset_sec):
+            raise ValueError('gt_diagnostic_offset_sec must be finite')
+        rtk_reference = self.declare_parameter('rtk_reference', 'xsens_imu').value
+        rtk_lidar_offsets = {
+            'xsens_imu': np.array([0.15905, 0.00067, -0.16824]),
+            'gnss_antenna': np.array([-0.09825, 0.00582, 0.72673]),
+        }
+        if rtk_reference not in rtk_lidar_offsets:
+            raise ValueError('rtk_reference must be xsens_imu or gnss_antenna')
+        self.reference_offset = None
+        self.interpolation_gap = 0.0
 
         self.gt_stamps: list[float] = []
         self.gt_pos = np.zeros((0, 3))
@@ -116,18 +153,35 @@ class M2DGRGroundTruthEvaluator(Node):
                     is_leica_pos_only = (
                         p.stem.startswith(('door_', 'hall_', 'lift_')) and not np.any(gt_quats)
                     )
+                    is_rtk_ecef = (
+                        p.stem.lower().startswith(('gate_', 'street_', 'circle_', 'walk_'))
+                        and 6.0e6 < np.linalg.norm(self.gt_pos[0]) < 7.0e6
+                    )
                     if is_leica_pos_only:
                         # M2DGR Leica 全站仪真值列序为左手系 (N, E, H)，交换前两列还原为右手系 ENU (E, N, H)
                         self.gt_pos = self.gt_pos[:, [1, 0, 2]]
                         # 车体底盘 -> IMU -> Velodyne 平移，叠加经轨迹反演验证的棱镜杆臂偏移（Velodyne 前向 +X）
-                        self.leica_offset = np.array([0.27255, -0.00053, 0.72 + 0.17954]) + np.array(
+                        self.reference_offset = np.array([0.27255, -0.00053, 0.72 + 0.17954]) + np.array(
                             [0.21374, -0.00146, 0.68356])
+                        self.interpolation_gap = 0.5
                         self.get_logger().info(
                             'Leica position-only GT: converted (N,E,H)->ENU and evaluating prism positions')
-                    r0 = quat_to_rot(*gt_quats[0])
-                    p0 = self.gt_pos[0]
-                    self.gt_local_pos = (r0.T @ (self.gt_pos - p0).T).T
-                    if not is_leica_pos_only:
+                    if is_rtk_ecef:
+                        # Both offsets are from the official calibration. The fused RTK/INS
+                        # solution defaults to the MTi origin; allow antenna-origin evaluation
+                        # because the dataset does not publish the receiver lever-arm setting.
+                        self.reference_offset = self.base_to_lidar_xyz + rtk_lidar_offsets[rtk_reference]
+                        self.interpolation_gap = 0.05
+                        self.gt_local_pos = ecef_to_enu(self.gt_pos)
+                        self.get_logger().info(
+                            'RTK/INS ECEF GT: converted to local ENU, '
+                            f'assumed {rtk_reference} origin; '
+                            f'base-to-reference translation={self.reference_offset.tolist()} m')
+                    else:
+                        r0 = quat_to_rot(*gt_quats[0])
+                        p0 = self.gt_pos[0]
+                        self.gt_local_pos = (r0.T @ (self.gt_pos - p0).T).T
+                    if self.reference_offset is None:
                         self._publish_gt_path()
                     self.get_logger().info(
                         f'Loaded M2DGR TUM GT ({len(self.gt_stamps)} poses) from {p}')
@@ -139,14 +193,27 @@ class M2DGRGroundTruthEvaluator(Node):
         self.odom_sub = self.create_subscription(Odometry, odom_topic, self._on_odom, 50)
         self.slam_path_sub = self.create_subscription(
             NavPath, slam_path_topic, self._on_slam_path, path_qos)
+        self.status_sub = self.create_subscription(
+            String, '/localization/status', self._on_status, path_qos)
+        self.map_pose_sub = self.create_subscription(
+            PoseStamped, '/localization/pose', self._on_map_pose, 50)
         self.timer = self.create_timer(3.0, self._report_and_flush)
+
+    def _on_status(self, msg):
+        self.localizing = msg.data not in ('mapping', 'viewing')
+
+    def _on_map_pose(self, msg):
+        if self.localizing:
+            t = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
+            p, q = msg.pose.position, msg.pose.orientation
+            self.map_records.append((t, p.x, p.y, p.z, q.x, q.y, q.z, q.w))
 
     def _publish_gt_path(self):
         if len(self.gt_local_pos) == 0:
             return
         positions = self.gt_local_pos
-        if self.leica_offset is not None:
-            # Leica 没有初始朝向。等到轨迹有足够的横向运动再将真值变换到 odom。
+        if self.reference_offset is not None:
+            # Fit the reference trajectory to odom once the motion constrains the alignment.
             if len(self.matched_est) < 5:
                 return
             est = np.asarray(self.matched_est)
@@ -168,6 +235,30 @@ class M2DGRGroundTruthEvaluator(Node):
             msg.poses.append(ps)
         self.gt_path_pub.publish(msg)
 
+    def _match_reference(self, t):
+        if not self.gt_stamps:
+            return None
+        idx = bisect.bisect_left(self.gt_stamps, t)
+        if self.interpolation_gap > 0.0:
+            if idx < len(self.gt_stamps) and self.gt_stamps[idx] == t:
+                return self.gt_local_pos[idx]
+            if not 0 < idx < len(self.gt_stamps):
+                return None
+            gap = self.gt_stamps[idx] - self.gt_stamps[idx - 1]
+            if not 0.0 < gap <= self.interpolation_gap:
+                return None
+            alpha = (t - self.gt_stamps[idx - 1]) / gap
+            return (1.0 - alpha) * self.gt_local_pos[idx - 1] + alpha * self.gt_local_pos[idx]
+        best_i = -1
+        best_dt = self.max_sync_diff
+        for cand in (idx - 1, idx):
+            if 0 <= cand < len(self.gt_stamps):
+                dt = abs(self.gt_stamps[cand] - t)
+                if dt < best_dt:
+                    best_dt = dt
+                    best_i = cand
+        return self.gt_local_pos[best_i] if best_i >= 0 else None
+
     def _on_odom(self, msg: Odometry):
         t = float(msg.header.stamp.sec) + float(msg.header.stamp.nanosec) * 1e-9
         p = msg.pose.pose.position
@@ -179,36 +270,16 @@ class M2DGRGroundTruthEvaluator(Node):
             self.path_length += float(np.linalg.norm(pos - self._last_est_pos))
         self._last_est_pos = pos
 
-        if self.gt_stamps:
-            idx = bisect.bisect_left(self.gt_stamps, t)
-            if self.leica_offset is not None:
-                # 棱镜约 6.5 Hz，按点云时刻插值。缺测超过 0.5 秒时跳过，避免跨断点估计。
-                if idx < len(self.gt_stamps) and self.gt_stamps[idx] == t:
-                    reference = self.gt_local_pos[idx]
-                elif 0 < idx < len(self.gt_stamps):
-                    gap = self.gt_stamps[idx] - self.gt_stamps[idx - 1]
-                    if not 0.0 < gap <= 0.5:
-                        return
-                    alpha = (t - self.gt_stamps[idx - 1]) / gap
-                    reference = (1.0 - alpha) * self.gt_local_pos[idx - 1] + alpha * self.gt_local_pos[idx]
-                else:
-                    return
-                self.matched_est.append(pos + quat_to_rot(q.x, q.y, q.z, q.w) @ self.leica_offset)
-                self.matched_gt.append(reference)
-                return
-            best_i = -1
-            best_dt = self.max_sync_diff
-            for cand in (idx - 1, idx):
-                if 0 <= cand < len(self.gt_stamps):
-                    dt = abs(self.gt_stamps[cand] - t)
-                    if dt < best_dt:
-                        best_dt = dt
-                        best_i = cand
-            if best_i >= 0:
-                self.matched_est.append(pos)
-                self.matched_gt.append(self.gt_local_pos[best_i])
+        reference = self._match_reference(t)
+        if reference is not None:
+            if self.reference_offset is not None:
+                pos = pos + quat_to_rot(q.x, q.y, q.z, q.w) @ self.reference_offset
+            self.matched_est.append(pos)
+            self.matched_gt.append(reference)
 
     def _on_slam_path(self, msg: NavPath):
+        if self.localizing:
+            return
         records = []
         for ps in msg.poses:
             t = float(ps.header.stamp.sec) + float(ps.header.stamp.nanosec) * 1e-9
@@ -220,41 +291,24 @@ class M2DGRGroundTruthEvaluator(Node):
             records.append((t, base_pos[0], base_pos[1], base_pos[2], q.x, q.y, q.z, q.w))
         self.slam_records = records
 
-    def _eval_records(self, records):
+    def _eval_records(self, records, gt_query_offset_sec=0.0):
         if not self.gt_stamps or len(records) < 5:
             return None
         est_pts = []
         gt_pts = []
         for rec in records:
-            t = rec[0]
+            # Only a separate diagnostic queries shifted reference time.
+            # Raw odometry and the primary time association remain intact.
+            t = rec[0] + gt_query_offset_sec
             pos = np.array([rec[1], rec[2], rec[3]], dtype=np.float64)
             rot = quat_to_rot(rec[4], rec[5], rec[6], rec[7])
-            idx = bisect.bisect_left(self.gt_stamps, t)
-            if self.leica_offset is not None:
-                if idx < len(self.gt_stamps) and self.gt_stamps[idx] == t:
-                    reference = self.gt_local_pos[idx]
-                elif 0 < idx < len(self.gt_stamps):
-                    gap = self.gt_stamps[idx] - self.gt_stamps[idx - 1]
-                    if not 0.0 < gap <= 0.5:
-                        continue
-                    alpha = (t - self.gt_stamps[idx - 1]) / gap
-                    reference = (1.0 - alpha) * self.gt_local_pos[idx - 1] + alpha * self.gt_local_pos[idx]
-                else:
-                    continue
-                est_pts.append(pos + rot @ self.leica_offset)
-                gt_pts.append(reference)
-            else:
-                best_i = -1
-                best_dt = self.max_sync_diff
-                for cand in (idx - 1, idx):
-                    if 0 <= cand < len(self.gt_stamps):
-                        dt = abs(self.gt_stamps[cand] - t)
-                        if dt < best_dt:
-                            best_dt = dt
-                            best_i = cand
-                if best_i >= 0:
-                    est_pts.append(pos)
-                    gt_pts.append(self.gt_local_pos[best_i])
+            reference = self._match_reference(t)
+            if reference is None:
+                continue
+            if self.reference_offset is not None:
+                pos = pos + rot @ self.reference_offset
+            est_pts.append(pos)
+            gt_pts.append(reference)
         if len(est_pts) < 5:
             return None
         est_arr = np.asarray(est_pts)
@@ -284,7 +338,10 @@ class M2DGRGroundTruthEvaluator(Node):
                         f'{rec[0]:.6f} {rec[1]:.6f} {rec[2]:.6f} {rec[3]:.6f} '
                         f'{rec[4]:.6f} {rec[5]:.6f} {rec[6]:.6f} {rec[7]:.6f}\n'
                     )
-        if self.slam_records:
+        if self.map_records:
+            map_out = out.with_name(out.stem + '_map' + out.suffix)
+            np.savetxt(map_out, self.map_records, fmt='%.9f')
+        if self.slam_records and not self.localizing:
             slam_out = out.with_name(out.stem + '_slam' + out.suffix)
             with slam_out.open('w', encoding='utf-8') as f:
                 for rec in self.slam_records:
@@ -301,10 +358,11 @@ class M2DGRGroundTruthEvaluator(Node):
             ate3, ate2, max3 = umeyama_se3_ate(
                 np.asarray(self.matched_est), np.asarray(self.matched_gt))
             slam_suffix = ''
-            slam_stats = self._eval_records(self.slam_records)
+            slam_stats = self._eval_records(self.map_records if self.localizing else self.slam_records)
             if slam_stats is not None:
                 sk, s3, s2, sz, smax = slam_stats
-                slam_suffix = f' || SLAM({sk} KFs) RMSE={s3:.3f}m (XY={s2:.3f}m, Z={sz:.3f}m, max={smax:.3f}m)'
+                label = f'Map localization({sk} poses)' if self.localizing else f'SLAM({sk} KFs)'
+                slam_suffix = f' || {label} RMSE={s3:.3f}m (XY={s2:.3f}m, Z={sz:.3f}m, max={smax:.3f}m)'
             self.get_logger().info(
                 f'[M2DGR Eval] poses={len(self.est_records)} matched={len(self.matched_est)} '
                 f'dist={self.path_length:.2f}m | Odom RMSE={ate3:.3f}m (XY={ate2:.3f}m, max={max3:.3f}m)'
@@ -327,14 +385,23 @@ class M2DGRGroundTruthEvaluator(Node):
                 f'max={max3:.3f}m)',
                 flush=True,
             )
-        slam_stats = self._eval_records(self.slam_records)
+        slam_stats = self._eval_records(self.map_records if self.localizing else self.slam_records)
         if slam_stats is not None:
             sk, s3, s2, sz, smax = slam_stats
+            label = '(Map localization) poses' if self.localizing else '(Closed-Loop SLAM) kfs'
             print(
-                f'[M2DGR Eval Final] (Closed-Loop SLAM) kfs={sk} | '
+                f'[M2DGR Eval Final] {label}={sk} | '
                 f'SE3 ATE RMSE={s3:.3f}m (XY={s2:.3f}m, Z={sz:.3f}m, max={smax:.3f}m)',
                 flush=True,
             )
+        if self.gt_diagnostic_offset_sec != 0.0:
+            stats = self._eval_records(self.est_records, self.gt_diagnostic_offset_sec)
+            if stats is not None:
+                count, ate3, ate2, atez, peak = stats
+                print(
+                    f'[M2DGR Timing Diagnostic] gt_query_offset={self.gt_diagnostic_offset_sec:+.6f}s '
+                    f'poses={count} | SE3 ATE RMSE={ate3:.3f}m '
+                    f'(XY={ate2:.3f}m, Z={atez:.3f}m, max={peak:.3f}m)', flush=True)
 
 
 def main():

@@ -77,6 +77,8 @@ public:
   const std::vector<LoopMatch> & loopClosures() const {return loop_closures_;}
   const Eigen::Isometry3d & mapFromOdom() const {return map_from_odom_;}
   std::optional<LoopClosureEvent> consumeLastLoopEvent();
+  // Reconstruct the display cloud from existing sensor poses without creating a session on disk.
+  static Cloud::Ptr archiveCloud(const MapData & archive, size_t max_points, uint64_t min_points);
 
 private:
   struct Index
@@ -96,6 +98,9 @@ private:
 
   void optimizeAndRebuild(const LoopMatch & match);
   void rebuildVoxelMap();
+  static Voxels projectArchive(const std::vector<ArchivedKeyframe> & frames,
+    double leaf, size_t limit, size_t reserve, bool strict);
+  static Cloud::Ptr centroids(const Voxels & voxels, uint64_t min_points);
 
   std::string frame_;
   double voxel_leaf_;
@@ -117,6 +122,6 @@ private:
 // Snapshot directories are immutable: an existing destination is never overwritten.
 std::filesystem::path saveSnapshot(const MapData & data, const std::filesystem::path & destination);
 MapData loadMap(const std::filesystem::path & path, const std::string & fallback_frame,
-  size_t max_points);
+  size_t max_points, uint64_t min_points = 1);
 }  // namespace my_nav2_mapping
 #endif

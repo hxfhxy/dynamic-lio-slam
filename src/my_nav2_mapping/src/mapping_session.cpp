@@ -396,20 +396,30 @@ void MappingSession::optimizeAndRebuild(const LoopMatch & match)
 
 void MappingSession::rebuildVoxelMap()
 {
+  voxels_ = projectArchive(keyframes_, voxel_leaf_, max_voxels_, voxels_.size(), false);
+}
+
+MappingSession::Voxels MappingSession::projectArchive(
+  const std::vector<ArchivedKeyframe> & frames, double leaf, size_t limit, size_t reserve, bool strict)
+{
   Voxels rebuilt;
-  rebuilt.reserve(std::min(max_voxels_, voxels_.size() + 4096));
-  const double inv_leaf = 1.0 / voxel_leaf_;
+  rebuilt.reserve(std::min(limit, reserve + 4096));
+  const double inv_leaf = 1.0 / leaf;
   Cloud kf_cloud;
-  for (const auto & kf : keyframes_) {
+  for (const auto & kf : frames) {
     kf_cloud.clear();
-    if (pcl::io::loadPCDFile((kf.directory / "cloud.pcd").string(), kf_cloud) != 0) {
+    if (pcl::io::loadPCDFile((kf.directory / "cloud.pcd").string(), kf_cloud) != 0 || kf_cloud.empty()) {
+      if (strict) {throw std::runtime_error("Invalid archived cloud " + kf.directory.string());}
       continue;
     }
     const Eigen::Matrix3d R = kf.pose.linear();
     const Eigen::Vector3d t = kf.pose.translation();
     for (const auto & pt : kf_cloud.points) {
       const Eigen::Vector3d world = R * Eigen::Vector3d(pt.x, pt.y, pt.z) + t;
-      if (!world.allFinite()) {continue;}
+      if (!world.allFinite() || (world.array().abs() * inv_leaf > 1e12).any()) {
+        if (strict) {throw std::runtime_error("Invalid archived point");}
+        continue;
+      }
       const Index idx{
         static_cast<int64_t>(std::floor(world.x() * inv_leaf)),
         static_cast<int64_t>(std::floor(world.y() * inv_leaf)),
@@ -417,7 +427,10 @@ void MappingSession::rebuildVoxelMap()
       };
       auto it = rebuilt.find(idx);
       if (it == rebuilt.end()) {
-        if (rebuilt.size() >= max_voxels_) {continue;}
+        if (rebuilt.size() >= limit) {
+          if (strict) {throw std::runtime_error("Archive exceeds map capacity");}
+          continue;
+        }
         Cell cell;
         cell.sum = world;
         cell.count = 1;
@@ -429,7 +442,13 @@ void MappingSession::rebuildVoxelMap()
       }
     }
   }
-  voxels_ = std::move(rebuilt);
+  return rebuilt;
+}
+
+Cloud::Ptr MappingSession::archiveCloud(const MapData & archive, size_t limit, uint64_t min_points)
+{
+  return centroids(projectArchive(archive.keyframes, archive.voxel_leaf, limit, 0, true),
+    archive.keyframes.size() >= min_points ? min_points : 1);
 }
 
 MapData MappingSession::data() const
@@ -438,21 +457,21 @@ MapData MappingSession::data() const
   result.frame = frame_;
   result.voxel_leaf = voxel_leaf_;
   result.keyframes = keyframes_;
-  result.cloud = std::make_shared<Cloud>();
-  result.cloud->reserve(voxels_.size());
-  const bool apply_min_pts = (min_voxel_points_ > 1) && (keyframes_.size() >= min_voxel_points_);
-  for (const auto & entry : voxels_) {
-    if (apply_min_pts && entry.second.count < min_voxel_points_) {continue;}
-    const Eigen::Vector3d point = entry.second.sum / entry.second.count;
-    result.cloud->push_back(pcl::PointXYZ(point.x(), point.y(), point.z()));
-  }
-  if (result.cloud->empty() && !voxels_.empty()) {
-    for (const auto & entry : voxels_) {
-      const Eigen::Vector3d point = entry.second.sum / entry.second.count;
-      result.cloud->push_back(pcl::PointXYZ(point.x(), point.y(), point.z()));
-    }
-  }
+  result.cloud = centroids(voxels_, keyframes_.size() >= min_voxel_points_ ? min_voxel_points_ : 1);
   return result;
+}
+
+Cloud::Ptr MappingSession::centroids(const Voxels & voxels, uint64_t min_points)
+{
+  auto cloud = std::make_shared<Cloud>();
+  cloud->reserve(voxels.size());
+  for (const auto & entry : voxels) {
+    if (entry.second.count < min_points) {continue;}
+    const Eigen::Vector3d point = entry.second.sum / entry.second.count;
+    cloud->push_back(pcl::PointXYZ(point.x(), point.y(), point.z()));
+  }
+  if (cloud->empty() && !voxels.empty() && min_points > 1) {return centroids(voxels, 1);}
+  return cloud;
 }
 
 fs::path saveSnapshot(const MapData & data, const fs::path & destination)
@@ -488,30 +507,54 @@ fs::path saveSnapshot(const MapData & data, const fs::path & destination)
   return final;
 }
 
-MapData loadMap(const fs::path & input, const std::string & fallback_frame, size_t max_points)
+MapData loadMap(const fs::path & input, const std::string & fallback_frame, size_t max_points,
+  uint64_t min_points)
 {
   MapData result;
   result.frame = fallback_frame;
   result.cloud = std::make_shared<Cloud>();
   const auto path = fs::absolute(input).lexically_normal();
   const bool bundle = fs::is_directory(path);
+  const bool archive = bundle && !fs::exists(path / "metadata.yaml") && fs::exists(path / "session.yaml");
   YAML::Node metadata;
   if (bundle) {
-    metadata = YAML::LoadFile((path / "metadata.yaml").string());
+    metadata = YAML::LoadFile((path / (archive ? "session.yaml" : "metadata.yaml")).string());
     if (metadata["format_version"].as<int>() != 1) {throw std::runtime_error("Unknown map format");}
     result.frame = metadata["frame_id"].as<std::string>();
     result.voxel_leaf = metadata["voxel_leaf"].as<double>();
-    if (metadata["points"].as<size_t>() > max_points) {throw std::runtime_error("Map exceeds point capacity");}
-    for (const auto id : metadata["keyframe_ids"].as<std::vector<uint64_t>>()) {
+    std::vector<uint64_t> ids;
+    if (archive) {
+      for (const auto & entry : fs::directory_iterator(path / "keyframes")) {
+        const auto label = entry.path().filename().string();
+        if (!entry.is_directory() || label.front() == '.') {continue;}
+        if (label.size() != 12 || label.find_first_not_of("0123456789") != std::string::npos) {
+          throw std::runtime_error("Invalid archived keyframe directory " + label);
+        }
+        ids.push_back(std::stoull(label));
+      }
+      if (ids.empty()) {throw std::runtime_error("No archived keyframes");}
+      std::sort(ids.begin(), ids.end());
+    } else {
+      if (metadata["points"].as<size_t>() > max_points) {throw std::runtime_error("Map exceeds point capacity");}
+      ids = metadata["keyframe_ids"].as<std::vector<uint64_t>>();
+    }
+    for (const auto id : ids) {
       auto record = readRecord(path / "keyframes" / name(id), result.frame, id);
       if (id != result.keyframes.size() || (!result.keyframes.empty() &&
-        record.stamp_ns <= result.keyframes.back().stamp_ns))
+        (record.stamp_ns <= result.keyframes.back().stamp_ns ||
+        record.sensor_frame != result.keyframes.back().sensor_frame)))
       {throw std::runtime_error("Invalid snapshot keyframe ordering");}
       result.keyframes.push_back(std::move(record));
     }
   }
-  if (result.frame.empty() || !std::isfinite(result.voxel_leaf) || result.voxel_leaf <= 0 ||
-    pcl::io::loadPCDFile((bundle ? path / "map.pcd" : path).string(), *result.cloud) != 0 ||
+  if (result.frame.empty() || !std::isfinite(result.voxel_leaf) || result.voxel_leaf <= 0) {
+    throw std::runtime_error("Invalid map frame or voxel size");
+  }
+  if (archive) {
+    result.cloud = MappingSession::archiveCloud(result, max_points, min_points);
+    return result;
+  }
+  if (pcl::io::loadPCDFile((bundle ? path / "map.pcd" : path).string(), *result.cloud) != 0 ||
     result.cloud->empty() || result.cloud->size() > max_points)
   {throw std::runtime_error("Invalid or empty PCD map");}
   for (const auto & point : *result.cloud) {

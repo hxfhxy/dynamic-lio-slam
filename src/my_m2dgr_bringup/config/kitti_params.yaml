@@ -12,7 +12,12 @@ gicp_frontend:
     use_imu: true
     # OXTS RT3003 为出厂标定战术级惯导且车辆起步即移动，跳过静止零偏采样
     imu_bias_samples: 0
-    # KITTI sync 雷达帧已由官方完成运动去畸变
+    # 运动起步时保留陀螺仪真实角速度，用短窗口估计粗略重力方向，
+    # 初速度以较大的协方差初始化，由随后的点面残差修正。
+    lio_initialization_mode: "moving"
+    lio_init_samples: 30
+    lio_initial_velocity_sigma: 3.0
+    # 当前 KITTI 对应的包没有逐点时间字段，无法再次执行逐点去畸变。
     deskew_points: false
     alignment_mode: "scan_to_submap"
     publish_navigation_odom: true
@@ -96,7 +101,13 @@ dynamic_point_filter:
 cloud_mapper:
   ros__parameters:
     use_sim_time: true
-    map_frame: "odom"
+    map_frame: "map"
+    odom_frame: "odom"
+    load_path: ""  # 历史归档或快照目录启用只读全局定位
+    localization_min_overlap: 0.72
+    localization_max_rmse: 0.30
+    localization_confirmations: 2
+    localization_max_misses: 3
     map_voxel_leaf: 0.15
     max_voxels: 5000000
     publish_rate: 0.5

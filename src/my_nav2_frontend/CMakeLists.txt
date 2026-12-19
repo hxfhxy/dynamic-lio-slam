@@ -42,6 +42,11 @@ target_include_directories(keyframe_submap PUBLIC include)
 target_include_directories(keyframe_submap SYSTEM PUBLIC ${PCL_INCLUDE_DIRS})
 target_link_libraries(keyframe_submap ${PCL_LIBRARIES})
 
+add_library(lio_filter STATIC src/lio_filter.cpp src/plane_matcher.cpp)
+target_include_directories(lio_filter PUBLIC include)
+target_include_directories(lio_filter SYSTEM PRIVATE ${small_gicp_SOURCE_DIR}/include)
+target_link_libraries(lio_filter keyframe_submap Eigen3::Eigen)
+
 add_executable(gicp_frontend src/gicp_frontend.cpp)
 target_include_directories(gicp_frontend SYSTEM PRIVATE
   ${PCL_INCLUDE_DIRS}
@@ -57,8 +62,9 @@ ament_target_dependencies(gicp_frontend
   pcl_conversions
   my_nav2_interfaces
 )
-target_link_libraries(gicp_frontend keyframe_submap Eigen3::Eigen)
+target_link_libraries(gicp_frontend keyframe_submap lio_filter Eigen3::Eigen)
 if(OpenMP_CXX_FOUND)
+  target_link_libraries(lio_filter OpenMP::OpenMP_CXX)
   target_link_libraries(gicp_frontend OpenMP::OpenMP_CXX)
 endif()
 
@@ -76,6 +82,8 @@ if(BUILD_TESTING)
   ament_add_gtest(test_gyro_buffer test/test_gyro_buffer.cpp)
   target_include_directories(test_gyro_buffer PRIVATE include)
   target_link_libraries(test_gyro_buffer Eigen3::Eigen)
+  ament_add_gtest(test_lio_filter test/test_lio_filter.cpp)
+  target_link_libraries(test_lio_filter lio_filter)
   ament_add_test(gicp_odometry
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test/test_gicp_odometry.py
     GENERATE_RESULT_FOR_RETURN_CODE_ZERO

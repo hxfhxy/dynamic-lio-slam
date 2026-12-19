@@ -14,6 +14,8 @@ find_package(nav_msgs REQUIRED)
 find_package(geometry_msgs REQUIRED)
 find_package(visualization_msgs REQUIRED)
 find_package(tf2_eigen REQUIRED)
+find_package(tf2_ros REQUIRED)
+find_package(std_msgs REQUIRED)
 find_package(pcl_conversions REQUIRED)
 find_package(my_nav2_interfaces REQUIRED)
 find_package(PCL REQUIRED COMPONENTS common io)
@@ -57,6 +59,7 @@ add_library(mapping_session STATIC
   src/pose_graph_optimizer.cpp
   src/loop_closure_detector.cpp
   src/mapping_session.cpp
+  src/map_localizer.cpp
 )
 target_include_directories(mapping_session PUBLIC include)
 target_include_directories(mapping_session SYSTEM PUBLIC
@@ -70,7 +73,7 @@ endif()
 
 add_executable(cloud_mapper src/cloud_mapper.cpp)
 ament_target_dependencies(cloud_mapper rclcpp sensor_msgs nav_msgs geometry_msgs
-  visualization_msgs tf2_eigen pcl_conversions my_nav2_interfaces)
+  visualization_msgs tf2_eigen tf2_ros std_msgs pcl_conversions my_nav2_interfaces)
 target_link_libraries(cloud_mapper mapping_session)
 use_system_usb(cloud_mapper)
 install(TARGETS cloud_mapper DESTINATION lib/${PROJECT_NAME})
@@ -97,5 +100,9 @@ if(BUILD_TESTING)
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test/test_mapping_roundtrip.py
     GENERATE_RESULT_FOR_RETURN_CODE_ZERO TIMEOUT 120
     ENV ROS_LOCALHOST_ONLY=1 ROS_DOMAIN_ID=174 ROS_LOG_DIR=/tmp/my_nav2_mapping_test_logs)
+  ament_add_test(map_localization
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test/test_map_localization.py
+    GENERATE_RESULT_FOR_RETURN_CODE_ZERO TIMEOUT 90
+    ENV ROS_LOCALHOST_ONLY=1 ROS_DOMAIN_ID=175 ROS_LOG_DIR=/tmp/my_nav2_localization_test_logs)
 endif()
 ament_package()

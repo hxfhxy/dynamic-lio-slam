@@ -1,6 +1,8 @@
 cloud_mapper:
   ros__parameters:
-    map_frame: odom
+    map_frame: map
+    odom_frame: odom
+    localize_on_load: true
     map_voxel_leaf: 0.1
     max_voxels: 2000000
     publish_rate: 1.0

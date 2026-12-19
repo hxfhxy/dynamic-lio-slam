@@ -1,19 +1,22 @@
-// 雷达前端：保留帧间 GICP，可选关键帧局部子地图配准。
-// 订阅 /points（16 线雷达，PointCloud2），发布 /lidar_odom（nav_msgs::Odometry）
-// /lidar_odom 保留雷达原始结果；/odom 和 odom -> base_footprint 供 Nav2 使用。
+// 两种前端共用点云预处理、关键帧、子地图和位姿发布。IESKF 直接接收点面观测。
+// /lidar_odom 在首帧雷达坐标系中，/odom 在首帧底盘坐标系中。
 // /ground_truth 只用来在终端里对照误差，不参与计算。
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstring>
+#include <deque>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 #include "my_nav2_frontend/gyro_buffer.hpp"
 #include "my_nav2_frontend/keyframe_submap.hpp"
+#include "my_nav2_frontend/plane_matcher.hpp"
 #include "my_nav2_interfaces/msg/mapping_keyframe.hpp"
 #include "geometry_msgs/msg/pose.hpp"
 #include "geometry_msgs/msg/pose_array.hpp"
@@ -37,9 +40,25 @@
 namespace
 {
 
+template<typename T>
+T readPointField(const uint8_t * data, bool big_endian)
+{
+  const uint16_t one = 1;
+  const bool host_big_endian = *reinterpret_cast<const uint8_t *>(&one) == 0;
+  T value;
+  if (host_big_endian == big_endian) {
+    std::memcpy(&value, data, sizeof(T));
+  } else {
+    std::array<uint8_t, sizeof(T)> bytes;
+    std::reverse_copy(data, data + sizeof(T), bytes.begin());
+    std::memcpy(&value, bytes.data(), sizeof(T));
+  }
+  return value;
+}
+
 pcl::PointCloud<pcl::PointXYZ>::Ptr finitePoints(
   const sensor_msgs::msg::PointCloud2 & msg,
-  std::vector<double> * out_rel_times = nullptr)
+  std::vector<double> * out_rel_times = nullptr, const std::string & time_unit = "auto")
 {
   const size_t total = static_cast<size_t>(msg.width) * static_cast<size_t>(msg.height);
   auto cloud = std::make_shared<pcl::PointCloud<pcl::PointXYZ>>();
@@ -63,8 +82,15 @@ pcl::PointCloud<pcl::PointXYZ>::Ptr finitePoints(
       time_dtype = f.datatype;
     }
   }
-  if (off_x < 0 || off_y < 0 || off_z < 0 || msg.point_step == 0 ||
-    msg.data.size() < total * msg.point_step)
+  const auto fits = [&](int offset, size_t bytes) {
+      return offset >= 0 && static_cast<size_t>(offset) + bytes <= msg.point_step;
+    };
+  if (msg.row_step < static_cast<size_t>(msg.width) * msg.point_step ||
+    msg.data.size() < static_cast<size_t>(msg.height) * msg.row_step)
+  {
+    return cloud;
+  }
+  if (!fits(off_x, 4) || !fits(off_y, 4) || !fits(off_z, 4) || msg.point_step == 0)
   {
     pcl::PointCloud<pcl::PointXYZ> raw;
     pcl::fromROSMsg(msg, raw);
@@ -76,40 +102,38 @@ pcl::PointCloud<pcl::PointXYZ>::Ptr finitePoints(
     return cloud;
   }
 
-  const bool read_time = (out_rel_times != nullptr && off_time >= 0);
+  const bool read_time = out_rel_times &&
+    fits(off_time, time_dtype == sensor_msgs::msg::PointField::FLOAT64 ? 8 : 4);
+  // Units apply to the entire field. Per-value heuristics break offsets near zero.
+  const double scale = time_unit == "ms" ? 1e-3 :
+    (time_unit == "ns" || (time_unit == "auto" &&
+    time_dtype == sensor_msgs::msg::PointField::UINT32) ? 1e-9 : 1.0);
   if (read_time) {
     out_rel_times->reserve(total);
   }
   const uint8_t * base_ptr = msg.data.data();
   for (size_t i = 0; i < total; ++i) {
-    const uint8_t * p = base_ptr + i * msg.point_step;
-    float x = 0.0f, y = 0.0f, z = 0.0f;
-    std::memcpy(&x, p + off_x, sizeof(float));
-    std::memcpy(&y, p + off_y, sizeof(float));
-    std::memcpy(&z, p + off_z, sizeof(float));
+    const uint8_t * p = base_ptr + (i / msg.width) * msg.row_step +
+      (i % msg.width) * msg.point_step;
+    const float x = readPointField<float>(p + off_x, msg.is_bigendian);
+    const float y = readPointField<float>(p + off_y, msg.is_bigendian);
+    const float z = readPointField<float>(p + off_z, msg.is_bigendian);
     if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) {
       continue;
     }
-    cloud->push_back(pcl::PointXYZ(x, y, z));
     if (read_time) {
       double rel_t = 0.0;
       if (time_dtype == sensor_msgs::msg::PointField::FLOAT32) {
-        float t32 = 0.0f;
-        std::memcpy(&t32, p + off_time, sizeof(float));
-        rel_t = static_cast<double>(t32);
+        rel_t = readPointField<float>(p + off_time, msg.is_bigendian);
       } else if (time_dtype == sensor_msgs::msg::PointField::FLOAT64) {
-        std::memcpy(&rel_t, p + off_time, sizeof(double));
+        rel_t = readPointField<double>(p + off_time, msg.is_bigendian);
       } else if (time_dtype == sensor_msgs::msg::PointField::UINT32) {
-        uint32_t tns = 0;
-        std::memcpy(&tns, p + off_time, sizeof(uint32_t));
-        rel_t = static_cast<double>(tns) * 1e-9;
+        rel_t = readPointField<uint32_t>(p + off_time, msg.is_bigendian);
       }
-      // 兼容毫秒或秒单位：若偏置绝对值在 (0.5, 200.0) 区间视为毫秒（部分驱动按 ms 写入）
-      if (std::isfinite(rel_t) && std::abs(rel_t) > 0.5 && std::abs(rel_t) <= 200.0) {
-        rel_t *= 1e-3;
-      }
-      out_rel_times->push_back(std::isfinite(rel_t) ? rel_t : 0.0);
+      if (!std::isfinite(rel_t)) {continue;}
+      out_rel_times->push_back(rel_t * scale);
     }
+    cloud->push_back(pcl::PointXYZ(x, y, z));
   }
   return cloud;
 }
@@ -213,6 +237,17 @@ public:
     imu_bias_target_samples_ = static_cast<size_t>(std::max<int64_t>(
       0, get_parameter("imu_bias_samples").as_int()));
     deskew_points_ = get_parameter("deskew_points").as_bool();
+    point_time_unit_ = declare_parameter("point_time_unit", "auto");
+    if (point_time_unit_ != "auto" && point_time_unit_ != "s" &&
+      point_time_unit_ != "ms" && point_time_unit_ != "ns")
+    {
+      throw std::invalid_argument("point_time_unit must be auto, s, ms or ns");
+    }
+    const double imu_time_offset = declare_parameter("imu_time_offset_sec", 0.0);
+    if (!std::isfinite(imu_time_offset) || std::abs(imu_time_offset) > 1.0) {
+      throw std::invalid_argument("imu_time_offset_sec must be finite and within +/-1 s");
+    }
+    imu_time_offset_ns_ = std::llround(imu_time_offset * 1e9);
     max_registration_range_ = get_parameter("max_registration_range").as_double();
     max_mapping_range_ = get_parameter("max_mapping_range").as_double();
     const auto mapping_qos_depth = get_parameter("mapping_keyframe_qos_depth").as_int();
@@ -238,6 +273,8 @@ public:
       mapping_pub_ = create_publisher<my_nav2_interfaces::msg::MappingKeyframe>(
         "/frontend/mapping_keyframe",
         rclcpp::QoS(static_cast<size_t>(mapping_qos_depth)).transient_local());
+      localization_pub_ = create_publisher<my_nav2_interfaces::msg::MappingKeyframe>(
+        "/frontend/localization_scan", 1);
     }
     if (alignment_mode_ != "scan_to_scan" && alignment_mode_ != "scan_to_submap") {
       throw std::invalid_argument("alignment_mode must be scan_to_scan or scan_to_submap");
@@ -280,7 +317,49 @@ public:
       points_qos.reliable().keep_last(10);
       imu_qos.reliable();
     }
-    if (declare_parameter("use_imu", false)) {
+    const bool use_imu = declare_parameter("use_imu", false);
+    frontend_ = declare_parameter("frontend", "gicp");
+    if (frontend_ == "ieskf") {
+      if (!use_imu || planar_motion_constraint_ || !submap_) {
+        throw std::invalid_argument("ieskf requires use_imu=true, planar=false and scan_to_submap");
+      }
+      my_nav2_frontend::LioConfig c;
+      c.init_samples = static_cast<int>(declare_parameter(
+        "lio_init_samples", static_cast<int64_t>(imu_bias_target_samples_)));
+      const auto initialization = declare_parameter("lio_initialization_mode", "stationary");
+      if (initialization != "stationary" && initialization != "moving") {
+        throw std::invalid_argument("lio_initialization_mode must be stationary or moving");
+      }
+      c.moving_initialization = initialization == "moving";
+      c.initial_velocity_sigma = declare_parameter(
+        "lio_initial_velocity_sigma", c.initial_velocity_sigma);
+      lio_init_samples_ = c.init_samples;
+      lio_moving_initialization_ = c.moving_initialization;
+      c.threads = static_cast<int>(num_threads_);
+      c.iterations = declare_parameter("lio_iterations", c.iterations);
+      c.min_planes = declare_parameter("lio_min_planes", c.min_planes);
+      c.gyro_noise = declare_parameter("lio_gyro_noise", c.gyro_noise);
+      c.accel_noise = declare_parameter("lio_accel_noise", c.accel_noise);
+      c.gyro_walk = declare_parameter("lio_gyro_walk", c.gyro_walk);
+      c.accel_walk = declare_parameter("lio_accel_walk", c.accel_walk);
+      c.plane_sigma = declare_parameter("lio_plane_sigma", c.plane_sigma);
+      c.neighbor_radius = declare_parameter("lio_neighbor_radius", c.neighbor_radius);
+      c.max_residual = declare_parameter("lio_max_residual", c.max_residual);
+      c.plane_min_tangent_variance = declare_parameter(
+        "lio_plane_min_tangent_variance", c.plane_min_tangent_variance);
+      c.plane_max_eigen_ratio = declare_parameter(
+        "lio_plane_max_eigen_ratio", c.plane_max_eigen_ratio);
+      c.plane_max_normal_variance = declare_parameter(
+        "lio_plane_max_normal_variance", c.plane_max_normal_variance);
+      c.plane_max_leverage = declare_parameter(
+        "lio_plane_max_leverage", c.plane_max_leverage);
+      redeskew_keyframes_ = declare_parameter("lio_redeskew_keyframes", false);
+      lio_ = std::make_unique<my_nav2_frontend::LioFilter>(c);
+      matcher_ = std::make_unique<my_nav2_frontend::PlaneMatcher>(c);
+    } else if (frontend_ != "gicp") {
+      throw std::invalid_argument("frontend must be gicp or ieskf");
+    }
+    if (use_imu) {
       const auto imu_topic = get_parameter("imu_topic").as_string();
       imu_sub_ = create_subscription<sensor_msgs::msg::Imu>(
         imu_topic, imu_qos,
@@ -301,8 +380,8 @@ public:
 
     RCLCPP_INFO(
       get_logger(),
-      "GICP mode %s listens to %s; navigation odometry %s. Ground truth is evaluation only.",
-      alignment_mode_.c_str(), points_topic.c_str(),
+      "%s mode %s listens to %s; navigation odometry %s. Ground truth is evaluation only.",
+      frontend_.c_str(), alignment_mode_.c_str(), points_topic.c_str(),
       publish_navigation_odom_ ? "enabled" : "disabled");
   }
 
@@ -313,6 +392,15 @@ private:
     Eigen::Isometry3d ground_truth{Eigen::Isometry3d::Identity()};
     bool have_ground_truth{false};
     rclcpp::Time stamp{0, 0, RCL_ROS_TIME};
+  };
+
+  struct PreparedScan
+  {
+    sensor_msgs::msg::PointCloud2::SharedPtr message;
+    pcl::PointCloud<pcl::PointXYZ>::Ptr cloud;
+    std::vector<double> times;
+    int64_t begin_ns;
+    int64_t end_ns;
   };
 
   void onGroundTruth(const nav_msgs::msg::Odometry::SharedPtr msg)
@@ -389,8 +477,8 @@ private:
     if (msg->header.frame_id.empty() || msg->angular_velocity_covariance[0] < 0.0) {return;}
     if (imu_frame_.empty()) {
       try {
-        imu_to_base_rotation_ = tf2::transformToEigen(tf_buffer_->lookupTransform(
-          base_frame_, msg->header.frame_id, tf2::TimePointZero)).rotation();
+        base_to_imu_ = tf2::transformToEigen(tf_buffer_->lookupTransform(
+          base_frame_, msg->header.frame_id, tf2::TimePointZero));
         imu_frame_ = msg->header.frame_id;
       } catch (const tf2::TransformException & ex) {
         RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
@@ -400,7 +488,21 @@ private:
     }
     if (msg->header.frame_id != imu_frame_) {return;}
     const auto & w = msg->angular_velocity;
-    Eigen::Vector3d rate = imu_to_base_rotation_ * Eigen::Vector3d(w.x, w.y, w.z);
+    const int64_t imu_ns = rclcpp::Time(msg->header.stamp).nanoseconds() + imu_time_offset_ns_;
+    if (lio_) {
+      const auto & a = msg->linear_acceleration;
+      if (msg->linear_acceleration_covariance[0] < 0.0 ||
+        !lio_->addImu({imu_ns,
+          {w.x, w.y, w.z}, {a.x, a.y, a.z}}))
+      {
+        RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
+          "IESKF skipped invalid or out-of-order IMU measurement");
+        return;
+      }
+      drainClouds();
+      return;
+    }
+    Eigen::Vector3d rate = base_to_imu_.linear() * Eigen::Vector3d(w.x, w.y, w.z);
     if (!rate.allFinite()) {return;}
 
     // 启动静止阶段自动估计实车 IMU 3 轴陀螺仪零偏（仅在角速度幅值 < 0.12 rad/s 时累计，防止起步就在转弯污染零偏）
@@ -427,61 +529,52 @@ private:
       rate -= imu_bias_;
     }
     if (planar_motion_constraint_) {rate.head<2>().setZero();}
-    gyro_.add(rclcpp::Time(msg->header.stamp).nanoseconds(), rate);
+    gyro_.add(imu_ns, rate);
   }
 
-  void deskewCloud(
-    const rclcpp::Time & stamp,
-    const std::vector<double> & rel_times,
-    pcl::PointCloud<pcl::PointXYZ> & cloud) const
+  bool deskewCloud(const PreparedScan & scan, pcl::PointCloud<pcl::PointXYZ> & cloud)
   {
-    if (!imu_sub_ || !deskew_points_ || rel_times.size() != cloud.size() || cloud.empty()) {
-      return;
-    }
-    double t_min = rel_times.front();
-    double t_max = rel_times.front();
-    for (double t : rel_times) {
-      t_min = std::min(t_min, t);
-      t_max = std::max(t_max, t);
-    }
-    const double span = t_max - t_min;
-    if (!std::isfinite(span) || span < 0.005 || span > 0.25) {
-      return;
-    }
-
-    // 预计算 64 档相对旋转查表，将整圈 Velodyne 扫描（~100 ms）内每个点反旋对齐到帧基准时刻
+    if (!imu_sub_ || scan.times.empty()) {return true;}
+    const auto [first, last] = std::minmax_element(scan.times.begin(), scan.times.end());
+    const double span = *last - *first;
     constexpr int kBins = 64;
-    const int64_t ref_ns = stamp.nanoseconds();
+    const int64_t reference_ns = rclcpp::Time(scan.message->header.stamp).nanoseconds();
     const Eigen::Matrix3d r_bl = base_to_lidar_.linear();
-    const Eigen::Matrix3d r_lb = r_bl.transpose();
-    std::array<Eigen::Matrix3d, kBins + 1> lut;
-    bool any_valid = false;
+    std::array<Eigen::Vector3d, kBins + 1> translations;
+    std::array<Eigen::Quaterniond, kBins + 1> rotations;
+    if (lio_ && !lio_->prepareDeskew(scan.begin_ns, scan.end_ns)) {return false;}
     for (int b = 0; b <= kBins; ++b) {
-      const double t_rel = t_min + span * (static_cast<double>(b) / static_cast<double>(kBins));
-      const int64_t pt_ns = ref_ns + static_cast<int64_t>(std::llround(t_rel * 1e9));
-      const auto rot_base = gyro_.rotation(ref_ns, pt_ns);
-      if (rot_base && rot_base->allFinite()) {
-        lut[static_cast<size_t>(b)] = r_lb * (*rot_base) * r_bl;
-        any_valid = true;
+      const double t_rel = *first + span * (static_cast<double>(b) / kBins);
+      const int64_t point_ns = reference_ns + std::llround(t_rel * 1e9);
+      if (lio_) {
+        const auto transform = lio_->relativeLidarPose(point_ns);
+        if (!transform) {return false;}
+        translations[b] = transform->translation();
+        rotations[b] = Eigen::Quaterniond(transform->rotation());
       } else {
-        lut[static_cast<size_t>(b)] = Eigen::Matrix3d::Identity();
+        const auto rot_base = gyro_.rotation(reference_ns, point_ns);
+        if (!rot_base || !rot_base->allFinite()) {return false;}
+        translations[b].setZero();
+        rotations[b] = Eigen::Quaterniond(r_bl.transpose() * (*rot_base) * r_bl);
       }
     }
-    if (!any_valid) {
-      return;
-    }
-    const double inv_span = static_cast<double>(kBins) / span;
+    // Interpolate the time lookup table instead of rounding a return to a bin.
     for (size_t i = 0; i < cloud.size(); ++i) {
-      const int idx = std::clamp(
-        static_cast<int>(std::llround((rel_times[i] - t_min) * inv_span)), 0, kBins);
+      const double index = span > 0.0 ?
+        std::clamp((scan.times[i] - *first) * kBins / span, 0.0, double(kBins)) : 0.0;
+      const int b = std::min(int(index), kBins - 1);
+      const double fraction = index - b;
       const Eigen::Vector3d p(cloud[i].x, cloud[i].y, cloud[i].z);
-      const Eigen::Vector3d q = lut[static_cast<size_t>(idx)] * p;
+      const Eigen::Vector3d q = rotations[b].slerp(fraction, rotations[b+1]) * p +
+        (1.0 - fraction) * translations[b] + fraction * translations[b+1];
       cloud[i].x = static_cast<float>(q.x());
       cloud[i].y = static_cast<float>(q.y());
       cloud[i].z = static_cast<float>(q.z());
     }
-    RCLCPP_INFO_ONCE(
-      get_logger(), "IMU per-point motion deskewing active (scan span=%.3f s)", span);
+    RCLCPP_INFO_ONCE(get_logger(),
+      "IMU deskew with signed point offsets [%.3f, %.3f] ms relative to cloud header",
+      *first * 1000.0, *last * 1000.0);
+    return true;
   }
 
   Eigen::Isometry3d predictIncrement(const rclcpp::Time & stamp, double dt)
@@ -515,6 +608,48 @@ private:
 
   void onCloud(const sensor_msgs::msg::PointCloud2::SharedPtr msg)
   {
+    const int64_t reference_ns = rclcpp::Time(msg->header.stamp).nanoseconds();
+    PreparedScan scan{msg, nullptr, {}, reference_ns, reference_ns};
+    scan.cloud = finitePoints(*msg, deskew_points_ ? &scan.times : nullptr, point_time_unit_);
+    if (scan.cloud->empty()) {return;}
+    if (deskew_points_ && !scan.times.empty()) {
+      const auto [first, last] = std::minmax_element(scan.times.begin(), scan.times.end());
+      if (*first < -0.25 || *last > 0.25 || *last - *first > 0.25) {
+        RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
+          "Point-time offsets outside the supported scan window; check point_time_unit");
+        return;
+      }
+      scan.begin_ns = std::min<int64_t>(reference_ns, reference_ns + std::llround(*first * 1e9));
+      scan.end_ns = std::max<int64_t>(reference_ns, reference_ns + std::llround(*last * 1e9));
+    } else if (deskew_points_) {
+      RCLCPP_WARN_ONCE(get_logger(), "No point-time field; using the cloud header without deskew");
+    }
+    if (!lio_) {
+      processCloud(scan);
+      return;
+    }
+    // Wait for the complete firing interval, including points after the header.
+    if (pending_.size() >= 10) {
+      pending_.pop_front();
+      RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
+        "IESKF waiting for IMU coverage, dropping oldest pending scan");
+    }
+    pending_.push_back(std::move(scan));
+    drainClouds();
+  }
+
+  void drainClouds()
+  {
+    while (!pending_.empty() && lio_->covered(pending_.front().end_ns)) {
+      auto scan = std::move(pending_.front());
+      pending_.pop_front();
+      processCloud(scan);
+    }
+  }
+
+  void processCloud(PreparedScan & scan)
+  {
+    const auto & msg = scan.message;
     // 外参从 URDF 的静态 TF 获取，不能直接把雷达位置当成底盘位置。
     if (!have_extrinsic_) {
       try {
@@ -536,42 +671,71 @@ private:
         "Ignoring cloud with a changed frame or non-increasing timestamp");
       return;
     }
-    std::vector<double> rel_times;
-    auto cloud = finitePoints(*msg, deskew_points_ ? &rel_times : nullptr);
-    if (deskew_points_ && !rel_times.empty()) {
-      deskewCloud(stamp, rel_times, *cloud);
-    }
-    // 车尾会被雷达扫到。这些点固定在车上，不能作为环境约束参与里程计配准。
-    auto environment = std::make_shared<pcl::PointCloud<pcl::PointXYZ>>();
-    auto mapping_cloud = mapping_pub_ ? std::make_shared<pcl::PointCloud<pcl::PointXYZ>>() : nullptr;
-    environment->reserve(cloud->size());
-    const double max_reg_r2 = max_registration_range_ * max_registration_range_;
-    const double max_map_r2 = max_mapping_range_ * max_mapping_range_;
-    for (const auto & point : *cloud) {
-      const double r2 =
-        static_cast<double>(point.x) * point.x +
-        static_cast<double>(point.y) * point.y +
-        static_cast<double>(point.z) * point.z;
-      const Eigen::Vector3d base = base_to_lidar_ *
-        Eigen::Vector3d(point.x, point.y, point.z);
-      if ((base.array() >= self_min_.array()).all() &&
-        (base.array() <= self_max_.array()).all())
-      {
-        continue;
+    const Eigen::Isometry3d imu_lidar = base_to_imu_.inverse() * base_to_lidar_;
+    if (lio_ && !lio_->predict(stamp.nanoseconds(), imu_lidar)) {
+      if (lio_->initialized()) {
+        RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
+          "IESKF IMU coverage gap, withholding odometry and map updates");
+      } else {
+        RCLCPP_INFO_THROTTLE(get_logger(), *get_clock(), 2000,
+          "IESKF waiting for %d IMU samples (%s initialization)",
+          lio_init_samples_, lio_moving_initialization_ ? "moving" : "stationary");
       }
-      if (mapping_cloud && r2 <= max_map_r2) {mapping_cloud->push_back(point);}
-      // 建图保留地面；配准仍使用原来的离地结构，导航基线不变。
-      if (r2 > max_reg_r2 || base.z() < min_registration_height_) {continue;}
-      environment->push_back(point);
-    }
-    cloud = environment;
-    if (cloud->size() < 50) {
-      return;  // 点太少，协方差估不出来
-    }
-    cloud = downsample(cloud, voxel_leaf_);
-    if (cloud->size() < 50) {
       return;
     }
+    // Self-returns are fixed on the robot, so remove them in the raw lidar
+    // frame before applying the static-world motion compensation.
+    auto cloud = scan.cloud;
+    size_t kept = 0;
+    for (size_t i = 0; i < cloud->size(); ++i) {
+      const auto & point = (*cloud)[i];
+      const Eigen::Vector3d base = base_to_lidar_ * Eigen::Vector3d(point.x, point.y, point.z);
+      if ((base.array() >= self_min_.array()).all() &&
+        (base.array() <= self_max_.array()).all()) {continue;}
+      (*cloud)[kept] = point;
+      if (!scan.times.empty()) {scan.times[kept] = scan.times[i];}
+      ++kept;
+    }
+    cloud->resize(kept);
+    if (!scan.times.empty()) {scan.times.resize(kept);}
+    if (cloud->size() < 50) {return;}
+    if (deskew_points_ && !scan.times.empty()) {
+      // Preserve raw coordinates only when the posterior refresh might use them.
+      if (lio_ && redeskew_keyframes_) {
+        cloud = std::make_shared<pcl::PointCloud<pcl::PointXYZ>>(*cloud);
+      }
+      if (!deskewCloud(scan, *cloud)) {
+        RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
+          "Incomplete IMU coverage for scan deskew");
+        if (lio_) {return;}
+        // Legacy rotation-only GICP can use a complete raw scan.
+      }
+    }
+
+    using Cloud = pcl::PointCloud<pcl::PointXYZ>;
+    const auto extractClouds = [&](const Cloud::Ptr & input) {
+        auto registration = std::make_shared<Cloud>();
+        auto mapping = mapping_pub_ ? std::make_shared<Cloud>() : nullptr;
+        registration->reserve(input->size());
+        const double max_reg_r2 = max_registration_range_ * max_registration_range_;
+        const double max_map_r2 = max_mapping_range_ * max_mapping_range_;
+        for (const auto & point : *input) {
+          const double r2 = static_cast<double>(point.x) * point.x +
+            static_cast<double>(point.y) * point.y + static_cast<double>(point.z) * point.z;
+          const Eigen::Vector3d base = base_to_lidar_ *
+            Eigen::Vector3d(point.x, point.y, point.z);
+          if (mapping && r2 <= max_map_r2) {mapping->push_back(point);}
+          if (r2 > max_reg_r2 || base.z() < min_registration_height_) {continue;}
+          registration->push_back(point);
+        }
+        if (registration->size() >= 50) {
+          registration = downsample(registration, voxel_leaf_);
+        }
+        return std::make_pair(registration, mapping);
+      };
+    auto [registration_cloud, mapping_cloud] = extractClouds(cloud);
+    cloud = registration_cloud;
+    if (cloud->size() < 50) {return;}
 
     Frame current;
     current.cloud = cloud;
@@ -584,6 +748,12 @@ private:
     }
 
     if (!previous_.cloud) {
+      if (lio_) {
+        lio_->commit();
+        RCLCPP_INFO(get_logger(), "IESKF initialized at %.6f (%s), gyro bias norm %.6f rad/s",
+          stamp.seconds(), lio_moving_initialization_ ? "moving" : "stationary",
+          lio_->state().bg.norm());
+      }
       previous_ = current;  // 第一帧只当目标，没有相对运动
       if (submap_) {
         if (submap_->addIfNeeded(cloud, accumulated_, stamp.nanoseconds())) {
@@ -597,12 +767,25 @@ private:
     }
 
     const double dt = (current.stamp - previous_.stamp).seconds();
-    const auto prediction = predictIncrement(stamp, dt);
     Eigen::Isometry3d delta = Eigen::Isometry3d::Identity();
     Eigen::Isometry3d candidate = Eigen::Isometry3d::Identity();
     bool aligned = false;
-    if (submap_) {
-      const Eigen::Isometry3d guess = accumulated_ * prediction;
+    if (lio_) {
+      const auto guess = lio_->lidarPose();
+      const auto target = submap_->target(guess.translation());
+      const Eigen::Isometry3d sensor_pose = base_to_lidar_ * guess;
+      const auto source = stripDynamicPoints(current.cloud, sensor_pose,
+        (sensor_pose * base_to_lidar_.inverse()).translation().z(), stamp);
+      aligned = matcher_->correct(*lio_, *source, target, imu_lidar);
+      if (!aligned) {
+        RCLCPP_WARN(get_logger(), "IESKF rejected plane update (%d constraints)",
+          lio_->lastPlanes().count);
+        return;
+      }
+      candidate = lio_->lidarPose();
+      delta = accumulated_.inverse() * candidate;
+    } else if (submap_) {
+      const Eigen::Isometry3d guess = accumulated_ * predictIncrement(stamp, dt);
       const auto target = submap_->target(guess.translation());
       if (target->size() >= 50) {
         aligned = align(target, current.cloud, candidate, guess);
@@ -612,7 +795,7 @@ private:
           "Local submap has fewer than 50 points; reduce submap_voxel_leaf");
       }
     } else {
-      aligned = align(previous_.cloud, current.cloud, delta, prediction);
+      aligned = align(previous_.cloud, current.cloud, delta, predictIncrement(stamp, dt));
       candidate = accumulated_ * delta;
     }
     if (!aligned) {
@@ -621,7 +804,7 @@ private:
     }
 
     if (!candidate.matrix().allFinite() || !delta.matrix().allFinite()) {
-      RCLCPP_WARN(get_logger(), "Reject non-finite GICP transform");
+      RCLCPP_WARN(get_logger(), "Reject non-finite frontend transform");
       return;
     }
 
@@ -657,8 +840,8 @@ private:
     {
       RCLCPP_WARN(
         get_logger(),
-        "Reject GICP step %.3f m (limit %.3f m), %.3f rad (limit %.3f rad) over dt=%.3f s",
-        step, max_step, turn, max_turn, dt);
+        "Reject %s step %.3f m (limit %.3f m), %.3f rad (limit %.3f rad) over dt=%.3f s",
+        frontend_.c_str(), step, max_step, turn, max_turn, dt);
       return;
     }
     if (!planar_motion_constraint_ && max_jump_z_speed_ > 0.0) {
@@ -670,13 +853,37 @@ private:
       if (dz > max_step_z) {
         RCLCPP_WARN(
           get_logger(),
-          "Reject GICP vertical Z jump %.3f m (limit %.3f m) over dt=%.3f s",
-          dz, max_step_z, dt);
+          "Reject %s vertical Z jump %.3f m (limit %.3f m) over dt=%.3f s",
+          frontend_.c_str(), dz, max_step_z, dt);
         return;
       }
     }
 
-    // 子地图配准直接给出绝对位姿，不能再乘一次 accumulated_。
+    if (lio_) {
+      // The lidar correction can change velocity and IMU biases. Reconstruct
+      // a keyframe from those posterior values before fusing it into the map.
+      // The already-consumed plane residuals are not applied a second time.
+      if (redeskew_keyframes_ && deskew_points_ && !scan.times.empty() &&
+        submap_->needsKeyframe(candidate, stamp.nanoseconds()))
+      {
+        auto refined = std::make_shared<Cloud>(*scan.cloud);
+        if (deskewCloud(scan, *refined)) {
+          auto [refined_reg, refined_map] = extractClouds(refined);
+          if (refined_reg->size() >= 50) {
+            cloud = refined_reg;
+            mapping_cloud = refined_map;
+            RCLCPP_INFO_ONCE(get_logger(), "IESKF keyframes refreshed using posterior IMU state");
+          }
+        }
+      }
+      lio_->commit();
+      const auto & planes = lio_->lastPlanes();
+      const auto & state = lio_->state();
+      RCLCPP_INFO_THROTTLE(get_logger(), *get_clock(), 2000,
+        "IESKF planes=%d rms=%.4f m speed=%.3f m/s |bg|=%.5f rad/s |ba|=%.4f m/s^2",
+        planes.count, std::sqrt(planes.squared_error / planes.count), state.velocity.norm(),
+        state.bg.norm(), state.ba.norm());
+    }
     accumulated_ = candidate;
     last_increment_ = delta;
     previous_dt_ = dt;
@@ -686,21 +893,26 @@ private:
       const double base_z = publish_navigation_odom_ ?
         (base_to_lidar_ * accumulated_ * base_to_lidar_.inverse()).translation().z() : 0.0;
       auto static_cloud = stripDynamicPoints(cloud, sensor_pose, base_z, stamp);
-      if (submap_->addIfNeeded(static_cloud, accumulated_, stamp.nanoseconds())) {
+      const bool is_keyframe = submap_->addIfNeeded(static_cloud, accumulated_, stamp.nanoseconds());
+      // Allow a stationary robot to verify a fix or accept a new initial pose.
+      // Supplemental observations never enter the local map or the mapping archive.
+      if (is_keyframe || (localization_pub_ && localization_pub_->get_subscription_count() &&
+        stamp.nanoseconds() - last_mapping_stamp_ >= 500000000LL))
+      {
         auto static_mapping = stripDynamicPoints(mapping_cloud, sensor_pose, base_z, stamp);
-        publishMappingKeyframe(static_mapping, msg->header.stamp);
+        publishMappingKeyframe(static_mapping, msg->header.stamp, is_keyframe);
       }
       submap_->target(accumulated_.translation());
       publishSubmap(msg->header.stamp);
     }
     publish(msg->header.stamp, accumulated_, dt);
-    logComparison(previous_, current, delta);
+    if (!lio_) {logComparison(previous_, current, delta);}
     previous_ = current;
   }
 
   void publishMappingKeyframe(
     const pcl::PointCloud<pcl::PointXYZ>::Ptr & cloud,
-    const builtin_interfaces::msg::Time & stamp)
+    const builtin_interfaces::msg::Time & stamp, bool is_keyframe = true)
   {
     if (!mapping_pub_) {return;}
     my_nav2_interfaces::msg::MappingKeyframe keyframe;
@@ -714,7 +926,8 @@ private:
     pcl::toROSMsg(*downsample(cloud, mapping_leaf_), keyframe.cloud);
     keyframe.cloud.header.stamp = stamp;
     keyframe.cloud.header.frame_id = lidar_frame_;
-    mapping_pub_->publish(keyframe);
+    last_mapping_stamp_ = rclcpp::Time(stamp).nanoseconds();
+    (is_keyframe ? mapping_pub_ : localization_pub_)->publish(keyframe);
   }
 
   bool align(
@@ -834,21 +1047,37 @@ private:
       odom.header.frame_id = odom_frame_;
       odom.child_frame_id = base_frame_;
       odom.pose.pose = tf2::toMsg(base_pose);
-      if (dt > 0.0) {
-        const Eigen::Vector3d velocity = base_pose.linear().transpose() *
-          (base_pose.translation() - previous_base_pose_.translation()) / dt;
-        odom.twist.twist.linear.x = velocity.x();
-        odom.twist.twist.linear.y = velocity.y();
-        const Eigen::Matrix3d rotation = previous_base_pose_.linear().transpose() * base_pose.linear();
-        odom.twist.twist.angular.z = std::atan2(rotation(1, 0), rotation(0, 0)) / dt;
-      }
-      // 固定协方差是仿真初始值，还不是由配准 Hessian 估计的置信度。
-      odom.pose.covariance[0] = odom.pose.covariance[7] = 0.02;
-      odom.pose.covariance[35] = 0.03;
-      odom.twist.covariance[0] = odom.twist.covariance[7] = 0.04;
-      odom.twist.covariance[35] = 0.06;
-      for (const auto index : {14, 21, 28}) {
-        odom.pose.covariance[index] = odom.twist.covariance[index] = 1e6;
+      if (lio_) {
+        const auto body = lio_->bodyEstimate(base_to_lidar_, base_to_imu_.inverse());
+        odom.twist.twist.linear.x = body.twist[0];
+        odom.twist.twist.linear.y = body.twist[1];
+        odom.twist.twist.linear.z = body.twist[2];
+        odom.twist.twist.angular.x = body.twist[3];
+        odom.twist.twist.angular.y = body.twist[4];
+        odom.twist.twist.angular.z = body.twist[5];
+        for (int r = 0; r < 6; ++r) {
+          for (int c = 0; c < 6; ++c) {
+            odom.pose.covariance[6*r+c] = body.pose_cov(r,c);
+            odom.twist.covariance[6*r+c] = body.twist_cov(r,c);
+          }
+        }
+      } else {
+        if (dt > 0.0) {
+          const Eigen::Vector3d velocity = base_pose.linear().transpose() *
+            (base_pose.translation() - previous_base_pose_.translation()) / dt;
+          odom.twist.twist.linear.x = velocity.x();
+          odom.twist.twist.linear.y = velocity.y();
+          const Eigen::Matrix3d rotation = previous_base_pose_.linear().transpose() * base_pose.linear();
+          odom.twist.twist.angular.z = std::atan2(rotation(1, 0), rotation(0, 0)) / dt;
+        }
+        // 固定协方差是仿真初始值，还不是由配准 Hessian 估计的置信度。
+        odom.pose.covariance[0] = odom.pose.covariance[7] = 0.02;
+        odom.pose.covariance[35] = 0.03;
+        odom.twist.covariance[0] = odom.twist.covariance[7] = 0.04;
+        odom.twist.covariance[35] = 0.06;
+        for (const auto index : {14, 21, 28}) {
+          odom.pose.covariance[index] = odom.twist.covariance[index] = 1e6;
+        }
       }
       navigation_odom_pub_->publish(odom);
     }
@@ -873,14 +1102,23 @@ private:
   std::string base_frame_;
   std::string lidar_frame_;
   std::string imu_frame_;
-  Eigen::Matrix3d imu_to_base_rotation_{Eigen::Matrix3d::Identity()};
+  Eigen::Isometry3d base_to_imu_{Eigen::Isometry3d::Identity()};
+  std::string frontend_;
+  std::unique_ptr<my_nav2_frontend::LioFilter> lio_;
+  std::unique_ptr<my_nav2_frontend::PlaneMatcher> matcher_;
+  std::deque<PreparedScan> pending_;
+  std::string point_time_unit_;
+  int64_t imu_time_offset_ns_{0};
   my_nav2_frontend::GyroBuffer gyro_;
   size_t imu_bias_target_samples_{0};
+  int lio_init_samples_{0};
+  bool lio_moving_initialization_{false};
   size_t imu_bias_count_{0};
   Eigen::Vector3d imu_bias_sum_{Eigen::Vector3d::Zero()};
   Eigen::Vector3d imu_bias_{Eigen::Vector3d::Zero()};
   bool imu_bias_ready_{false};
   bool deskew_points_{false};
+  bool redeskew_keyframes_{false};
   double max_registration_range_{60.0};
   double max_mapping_range_{60.0};
   Eigen::Vector3d self_min_;
@@ -924,6 +1162,8 @@ private:
   rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr submap_pub_;
   rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr keyframes_pub_;
   rclcpp::Publisher<my_nav2_interfaces::msg::MappingKeyframe>::SharedPtr mapping_pub_;
+  rclcpp::Publisher<my_nav2_interfaces::msg::MappingKeyframe>::SharedPtr localization_pub_;
+  int64_t last_mapping_stamp_{0};
   std::unique_ptr<tf2_ros::TransformBroadcaster> tf_broadcaster_;
   std::shared_ptr<tf2_ros::Buffer> tf_buffer_;
   std::shared_ptr<tf2_ros::TransformListener> tf_listener_;

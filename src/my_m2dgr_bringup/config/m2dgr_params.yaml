@@ -8,11 +8,33 @@ gicp_frontend:
     use_sim_time: true
     points_topic: "/velodyne_points"
     imu_topic: "/handsfree/imu"
+    # gicp 保留原前端。ieskf 用点到局部平面残差直接更新 15 维误差状态，需要静止起步。
+    frontend: "gicp"
+    lio_iterations: 5
+    # 可选：IESKF 更新后用后验速度与零偏重新补偿写入地图的关键帧。
+    lio_redeskew_keyframes: false
+    lio_min_planes: 50
+    lio_neighbor_radius: 1.2   # 8 个邻点的最大半径，m
+    lio_max_residual: 0.25     # 单点平面距离门限，m
+    lio_plane_sigma: 0.08      # 点到平面观测标准差，m
+    lio_plane_min_tangent_variance: 0.0025  # 邻域第二小特征值下限，m²
+    lio_plane_max_eigen_ratio: 0.10          # 最小 / 第二小特征值比上限
+    lio_plane_max_normal_variance: 0.0036   # 平面法向方差上限，m²
+    lio_plane_max_leverage: 4.0              # 邻域平面切向外推量上限，无量纲
+    # 连续时间噪声密度与零偏随机游走，初始经验值，单位为 SI / sqrt(Hz)
+    lio_gyro_noise: 0.004
+    lio_accel_noise: 0.10
+    lio_gyro_walk: 0.0001
+    lio_accel_walk: 0.003
     # 本工程转换的 ROS 2 bag 使用可靠发布，回放时避免大点云分片丢失。
     reliable_replay: true
     use_imu: true
     imu_bias_samples: 150
     deskew_points: true
+    # VLP-32C time 字段是相对 PointCloud2 header 的有符号秒数。
+    point_time_unit: "s"
+    # 统一到雷达时钟：IMU 使用 header.stamp + 此偏移。默认零，需独立标定后修改。
+    imu_time_offset_sec: 0.0
     alignment_mode: "scan_to_submap"
     publish_navigation_odom: true
     publish_mapping_keyframes: true
@@ -98,7 +120,20 @@ dynamic_point_filter:
 cloud_mapper:
   ros__parameters:
     use_sim_time: true
-    map_frame: "odom"
+    map_frame: "map"
+    odom_frame: "odom"
+    # 空字符串为建图。填写历史归档目录或快照目录启用只读全局定位，纯 PCD 需 RViz 初始位姿。
+    load_path: ""
+    localization_candidates: 3
+    localization_half_window: 2
+    localization_sc_distance: 0.22
+    localization_min_overlap: 0.72
+    localization_max_rmse: 0.24
+    localization_confirmations: 2
+    localization_max_misses: 3
+    localization_timeout_sec: 2.0  # 里程计仍在更新但长期无有效配准时停止全局 TF
+    localization_max_update_m: 0.8
+    localization_max_update_rad: 0.2
     map_voxel_leaf: 0.05
     max_voxels: 5000000
     publish_rate: 0.5

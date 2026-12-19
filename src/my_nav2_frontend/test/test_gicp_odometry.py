@@ -19,7 +19,7 @@ from geometry_msgs.msg import TransformStamped
 from my_nav2_interfaces.msg import MappingKeyframe
 from nav_msgs.msg import Odometry, Path as NavPath
 from rclpy.qos import DurabilityPolicy, QoSProfile
-from sensor_msgs.msg import PointCloud2
+from sensor_msgs.msg import Imu, PointCloud2, PointField
 from sensor_msgs_py import point_cloud2
 from std_msgs.msg import Header
 from tf2_msgs.msg import TFMessage
@@ -41,10 +41,13 @@ class GicpOdometryTest(unittest.TestCase):
     def test_scan_to_submap(self):
         self.exercise_frontend('scan_to_submap')
 
-    def exercise_frontend(self, mode):
+    def test_ieskf_waits_for_imu_and_recovers_after_bad_scan(self):
+        self.exercise_frontend('scan_to_submap', tight=True)
+
+    def exercise_frontend(self, mode, tight=False):
         namespace = f'/gicp_regression_{os.getpid()}'
         ros_args = ['--ros-args']
-        for topic in ('points', 'odom', 'lidar_odom', 'ground_truth', 'tf', 'tf_static',
+        for topic in ('points', 'imu', 'odom', 'lidar_odom', 'ground_truth', 'tf', 'tf_static',
                       'frontend/local_submap', 'frontend/keyframes', 'frontend/mapping_keyframe'):
             ros_args.extend(['-r', f'/{topic}:={namespace}/{topic}'])
         rclpy.init(args=ros_args)
@@ -59,6 +62,7 @@ class GicpOdometryTest(unittest.TestCase):
         node.create_subscription(MappingKeyframe, '/frontend/mapping_keyframe', mapping_frames.append,
                                  QoSProfile(depth=10, durability=DurabilityPolicy.TRANSIENT_LOCAL))
         publisher = node.create_publisher(PointCloud2, '/points', 10)
+        imu_pub = node.create_publisher(Imu, '/imu', 100) if tight else None
         broadcaster = StaticTransformBroadcaster(node)
         static = TransformStamped()
         static.header.frame_id = 'base_footprint'
@@ -82,6 +86,11 @@ class GicpOdometryTest(unittest.TestCase):
                       '-p', f'publish_mapping_keyframes:={str(mode == "scan_to_submap").lower()}',
                       '-p', 'keyframe_translation:=0.12', '-p', 'keyframe_rotation:=0.16',
                       '-p', 'keyframe_max_count:=4', '-p', 'submap_max_keyframes:=2']
+        if tight:
+            parameters += ['-p', 'frontend:=ieskf', '-p', 'use_imu:=true',
+                           '-p', 'planar_motion_constraint:=false', '-p', 'imu_bias_samples:=20',
+                           '-p', 'reliable_replay:=true', '-p', 'min_registration_height:=-0.2',
+                           '-p', 'deskew_points:=true', '-p', 'point_time_unit:=s']
         process = subprocess.Popen([str(executable)] + ros_args + parameters, stdout=log, stderr=log,
                                    env=env, start_new_session=True)
 
@@ -114,6 +123,18 @@ class GicpOdometryTest(unittest.TestCase):
                 xyz += 100.0  # no correspondences; must not replace the accepted reference
             header = Header(frame_id='test_laser')
             header.stamp.sec, header.stamp.nanosec = divmod(stamp_ns, 10**9)
+            if tight:
+                fields = [PointField(name=name, offset=i*4,
+                          datatype=PointField.FLOAT32, count=1)
+                          for i, name in enumerate(('x', 'y', 'z', 'time'))]
+                rel = np.linspace(-0.09, 0.005, len(xyz))
+                # The last finite point must be measured after the frame header.
+                rel[-3] = 0.005
+                # The self-return is removed before deskew; include one actual
+                # environment return beyond the header as well.
+                rel[-4] = 0.005
+                return point_cloud2.create_cloud(header, fields,
+                    np.column_stack((xyz, rel)).astype(np.float32).tolist())
             return point_cloud2.create_cloud_xyz32(header, xyz.astype(np.float32).tolist())
 
         def stamp_ns(message):
@@ -128,6 +149,48 @@ class GicpOdometryTest(unittest.TestCase):
             wait_for(lambda: publisher.get_subscription_count() > 0)
             broadcaster.sendTransform(static)
             first = cloud(10 * 10**9, pose(0, 0, 0))
+            if tight:
+                wait_for(lambda: imu_pub.get_subscription_count() > 0)
+
+                def send_imu(start, end):
+                    for k in range(start, end):
+                        msg = Imu()
+                        msg.header.frame_id = 'base_footprint'
+                        ns = 10 * 10**9 + k * 10**7
+                        msg.header.stamp.sec, msg.header.stamp.nanosec = divmod(ns, 10**9)
+                        msg.linear_acceleration.z = 9.81
+                        imu_pub.publish(msg)
+
+                spin_for(0.2)
+                send_imu(-30, 0)
+                publisher.publish(first)
+                spin_for(0.15)
+                self.assertFalse(received)
+                send_imu(0, 1)
+                spin_for(0.15)
+                self.assertFalse(received, 'Deskew must wait for points after the header')
+                send_imu(1, 2)
+                wait_for(lambda: received and mapping_frames)
+                self.assertEqual(stamp_ns(received[0]), 10 * 10**9)
+                send_imu(2, 22)
+                # A valid-sized cloud with no nearby planes must not release a pose.
+                broken = cloud(10200000000, pose(-12, 0, 0))
+                publisher.publish(broken)
+                spin_for(0.15)
+                self.assertEqual(len(received), 1)
+                publisher.publish(cloud(10300000000, pose(.04, 0, 0)))
+                send_imu(22, 31)
+                spin_for(0.15)
+                self.assertEqual(len(received), 1)
+                send_imu(31, 32)
+                wait_for(lambda: len(received) >= 2)
+                self.assertEqual(stamp_ns(received[-1]), 10300000000)
+                self.assertAlmostEqual(received[-1].pose.pose.position.x, .04, delta=.012)
+                cov = np.asarray(received[-1].pose.covariance).reshape(6, 6)
+                self.assertTrue(np.all(np.linalg.eigvalsh(cov) > 0))
+                self.assertLess(cov[2, 2], 1.)
+                self.assertEqual(len(mapping_frames), 1)
+                return
             deadline = time.monotonic() + 8
             while not received and time.monotonic() < deadline:
                 publisher.publish(first)

@@ -63,6 +63,42 @@ TEST(LioFilter, StationaryInitializationInterpolationAndTimestampGuards)
   EXPECT_EQ(f.state().ns, 411*ms);
 }
 
+TEST(LioFilter, LongGapAndEvictedHistoryRequireFreshSamplesAndLidarAcceptance)
+{
+  for (int gap_ms : {250, 12000}) {
+    LioFilter f(config());
+    Pose extrinsic = Pose::Identity();
+    extrinsic.translation() = Vec3(.3, -.2, .1);
+    start(f, extrinsic);
+    const int resume = 200 + gap_ms;
+    for (int t = resume; t <= resume + 120; t += 10) {
+      ASSERT_TRUE(f.addImu({t*ms, bias, stationary}));
+    }
+    ASSERT_FALSE(f.predict((resume + 40)*ms, extrinsic));
+    ASSERT_TRUE(f.predict((resume + 60)*ms, extrinsic));
+    ASSERT_TRUE(f.recovering());
+    EXPECT_FALSE(f.prepareDeskew((resume - 10)*ms, (resume + 60)*ms));
+    EXPECT_FALSE(f.update([](const Pose &) {return PlaneSystem{};}));
+    EXPECT_EQ(f.state().ns, 200*ms);
+    ASSERT_TRUE(f.predict((resume + 100)*ms, extrinsic));
+    ASSERT_TRUE(f.prepareDeskew(resume*ms, (resume + 110)*ms));
+    ASSERT_TRUE(f.update([&](const Pose & pose) {
+      PlaneSystem sys;
+      for (int i = 0; i < 100; ++i) {
+        sys.add(Vec3::Zero(), pose, Vec3::UnitX(), Vec3(-.26, 0, 0), 1000);
+      }
+      return sys;
+    }));
+    f.commit();
+    EXPECT_TRUE(f.state().bg.isApprox(bias));
+    EXPECT_NEAR(f.lidarPose().translation().x(), .04, 1e-4);
+    EXPECT_EQ(f.state().covariance.llt().info(), Eigen::Success);
+    ASSERT_TRUE(f.predict((resume + 120)*ms, extrinsic));
+    EXPECT_FALSE(f.recovering());
+    EXPECT_NEAR(f.lidarPose().translation().x(), .04, 1e-4);
+  }
+}
+
 TEST(LioFilter, MovingStartRejected)
 {
   LioFilter f(config());
@@ -71,6 +107,19 @@ TEST(LioFilter, MovingStartRejected)
   }
   EXPECT_FALSE(f.predict(200*ms, Pose::Identity()));
   EXPECT_FALSE(f.initialized());
+}
+
+TEST(LioFilter, ImuHistoryCanRollPastLastCommittedScan)
+{
+  LioFilter f(config());
+  start(f);
+  for (int t = 210; t <= 12200; t += 10) {
+    ASSERT_TRUE(f.addImu({t*ms, bias, stationary}));
+  }
+  ASSERT_TRUE(f.predict(12200*ms, Pose::Identity()));
+  EXPECT_TRUE(f.recovering());
+  EXPECT_EQ(f.state().ns, 200*ms);
+  EXPECT_TRUE(f.prepareDeskew(12100*ms, 12200*ms));
 }
 
 TEST(LioFilter, MovingInitializationLearnsVelocityFromPlaneResiduals)

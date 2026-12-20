@@ -21,6 +21,52 @@ from std_msgs.msg import Header
 
 
 class MapperRoundTrip(unittest.TestCase):
+    def test_shutdown_before_first_map_timer(self):
+        """A burst must produce a complete final map even with no timer tick."""
+        executable = Path(get_package_prefix('my_nav2_mapping')) / 'lib/my_nav2_mapping/cloud_mapper'
+        with tempfile.TemporaryDirectory() as temp:
+            archive = Path(temp) / 'burst'
+            process = subprocess.Popen([str(executable), '--ros-args',
+                '-p', f'archive_directory:={archive}', '-p', 'publish_rate:=0.01',
+                '-p', 'map_frame:=odom', '-p', 'map_voxel_leaf:=0.05'])
+            rclpy.init()
+            node = rclpy.create_node('shutdown_regression')
+            qos = QoSProfile(depth=100, durability=DurabilityPolicy.TRANSIENT_LOCAL)
+            publisher = node.create_publisher(MappingKeyframe, '/frontend/mapping_keyframe', qos)
+            counts = []
+            node.create_subscription(NavPath, '/mapping/trajectory',
+                                     lambda path: counts.append(len(path.poses)), qos)
+            try:
+                deadline = time.monotonic() + 8
+                while not publisher.get_subscription_count() and time.monotonic() < deadline:
+                    rclpy.spin_once(node, timeout_sec=.02)
+                self.assertTrue(publisher.get_subscription_count())
+                for i in range(80):
+                    msg = MappingKeyframe()
+                    msg.id = i
+                    msg.header.frame_id = 'odom'
+                    msg.header.stamp.sec = i + 1
+                    msg.pose.orientation.w = 1.
+                    msg.pose.position.x = float(i)
+                    msg.cloud = point_cloud2.create_cloud_xyz32(
+                        Header(frame_id='laser', stamp=msg.header.stamp), [(1., 0., 0.)])
+                    publisher.publish(msg)
+                while counts[-1:] != [80] and time.monotonic() < deadline:
+                    rclpy.spin_once(node, timeout_sec=.02)
+                self.assertEqual(counts[-1:], [80])
+            finally:
+                if process.poll() is None:
+                    process.send_signal(signal.SIGINT)
+                process.wait(timeout=5)
+                node.destroy_node()
+                rclpy.shutdown()
+            self.assertEqual(process.returncode, 0)
+            rows = (archive / 'trajectory_lidar_ns.txt').read_text().splitlines()
+            self.assertEqual([int(row.split()[0]) for row in rows],
+                             [(i + 1) * 10**9 for i in range(80)])
+            self.assertEqual(len(list((archive / 'keyframes').glob('*/cloud.pcd'))), 80)
+            self.assertIn(b'POINTS 80\n', (archive / 'map.pcd').read_bytes()[:300])
+
     def test_archive_save_reload_and_failures(self):
         namespace = f'/mapping_test_{os.getpid()}'
         args = ['--ros-args']

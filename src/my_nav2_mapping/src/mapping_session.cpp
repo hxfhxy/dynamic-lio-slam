@@ -83,27 +83,29 @@ ArchivedKeyframe readRecord(const fs::path & directory, const std::string & fram
 }
 }  // namespace
 
-size_t MappingSession::Hash::operator()(const Index & index) const
-{
-  size_t result = std::hash<int64_t>{}(index.x);
-  for (const auto value : {index.y, index.z}) {
-    result ^= std::hash<int64_t>{}(value) + 0x9e3779b9 + (result << 6) + (result >> 2);
-  }
-  return result;
-}
-
 MappingSession::MappingSession(std::string frame, double leaf, size_t max_voxels,
   const fs::path & archive_directory, bool remove_dynamic_voxels, uint64_t min_voxel_points,
-  bool enable_loop_closure, LoopClosureConfig loop_config, PoseGraphOptions pgo_options)
+  bool enable_loop_closure, LoopClosureConfig loop_config, PoseGraphOptions pgo_options,
+  bool defer_projection)
 : frame_(std::move(frame)), voxel_leaf_(leaf), max_voxels_(max_voxels),
   remove_dynamic_voxels_(remove_dynamic_voxels),
   min_voxel_points_(std::max<uint64_t>(1, min_voxel_points)),
-  pgo_options_(pgo_options)
+  defer_projection_(defer_projection), pgo_options_(pgo_options)
 {
   if (frame_.empty() || !std::isfinite(leaf) || leaf <= 0 || max_voxels == 0) {
     throw std::invalid_argument("Invalid map frame, voxel size or capacity");
   }
+  projection_.grid = dynamic_voxel_mapping::VoxelMap({
+    voxel_leaf_, max_voxels_, remove_dynamic_voxels_ ?
+    dynamic_voxel_mapping::ClearingMode::FiniteReturns :
+    dynamic_voxel_mapping::ClearingMode::Disabled});
   if (enable_loop_closure) {
+    if (pgo_options_.max_iterations < 1 || !std::isfinite(pgo_options_.initial_lambda) ||
+      pgo_options_.initial_lambda <= 0 || !std::isfinite(pgo_options_.huber_delta) ||
+      pgo_options_.huber_delta < 0)
+    {throw std::invalid_argument("Invalid PGO iterations, damping or Huber threshold");}
+    // Validate before creating the archive, even if the first loop is far away.
+    loopInformation(0.06, pgo_options_);
     loop_detector_ = std::make_unique<LoopClosureDetector>(std::move(loop_config));
   }
   if (archive_directory.empty()) {
@@ -120,6 +122,8 @@ MappingSession::MappingSession(std::string frame, double leaf, size_t max_voxels
   session["format_version"] = 1;
   session["frame_id"] = frame_;
   session["voxel_leaf"] = leaf;
+  session["remove_dynamic_voxels"] = remove_dynamic_voxels_;
+  session["min_voxel_points"] = min_voxel_points_;
   writeYaml(directory_ / "session.yaml", session);
 }
 
@@ -136,22 +140,16 @@ void MappingSession::add(const Keyframe & frame)
   const Eigen::Isometry3d raw_pose = frame.pose;
   const Eigen::Isometry3d mapped_pose = map_from_odom_ * raw_pose;
 
-  Voxels incoming;
-  for (const auto & point : *frame.cloud) {
-    const Eigen::Vector3d world = mapped_pose * Eigen::Vector3d(point.x, point.y, point.z);
-    const Eigen::Vector3d index = (world / voxel_leaf_).array().floor();
-    if (!world.allFinite() || !index.allFinite() || (index.array().abs() > 1e12).any()) {
-      throw std::invalid_argument("Non-finite or out-of-range map point");
+  dynamic_voxel_mapping::VoxelMap::PreparedScan incoming;
+  if (defer_projection_) {
+    for (const auto & point : *frame.cloud) {
+      const Eigen::Vector3d world = mapped_pose * Eigen::Vector3d(point.x, point.y, point.z);
+      if (!world.allFinite() || (world.array().abs() / voxel_leaf_ > 1e12).any()) {
+        throw std::invalid_argument("Non-finite or out-of-range map point");
+      }
     }
-    auto & cell = incoming[Index{static_cast<int64_t>(index.x()),
-      static_cast<int64_t>(index.y()), static_cast<int64_t>(index.z())}];
-    cell.sum += world;
-    ++cell.count;
-  }
-  size_t new_voxels = 0;
-  for (const auto & entry : incoming) {new_voxels += voxels_.count(entry.first) == 0;}
-  if (new_voxels > max_voxels_ - voxels_.size()) {
-    throw std::runtime_error("Global voxel capacity reached; save map and start a new session");
+  } else {
+    incoming = projection_.grid.prepare(*frame.cloud, mapped_pose);
   }
 
   const auto final = directory_ / "keyframes" / name(frame.id);
@@ -164,123 +162,8 @@ void MappingSession::add(const Keyframe & frame)
     writeYaml(staging / "pose.yaml", recordYaml(record, frame_));
     fs::rename(staging, final);
   } catch (...) {fs::remove_all(staging); throw;}
-  for (const auto & entry : incoming) {
-    auto & cell = voxels_[entry.first];
-    cell.sum += entry.second.sum;
-    cell.count += entry.second.count;
-    ++cell.keyframe_hits;
-    cell.clear_misses = 0;
-  }
-
-  // 可选动态鬼影清理：仅对真实稠密扫描（>=50点）用球面深度图剔除仅出现少数帧且随后被多次穿透的动障体素
-  if (remove_dynamic_voxels_ && !keyframes_.empty() && frame.cloud->size() >= 50) {
-    constexpr int kNumAz = 360;
-    constexpr int kNumEl = 24;
-    constexpr double kPi = 3.14159265358979323846;
-    constexpr double kTwoPi = 2.0 * kPi;
-    constexpr double kMinEl = -16.0 * kPi / 180.0;
-    constexpr double kMaxEl = 15.0 * kPi / 180.0;
-    constexpr double kSkyClearMinEl = -4.0 * kPi / 180.0;
-    constexpr double kElScale = static_cast<double>(kNumEl - 1) / (kMaxEl - kMinEl);
-    constexpr double kClearMinRange = 0.45;
-    constexpr double kClearMaxRange = 10.0;
-    constexpr double kVisibilityMargin = 0.25;
-    constexpr double kMinDynamicHeight = 0.06;
-
-    std::vector<float> range_img(static_cast<size_t>(kNumAz * kNumEl),
-      std::numeric_limits<float>::infinity());
-    std::vector<double> near_z;
-    near_z.reserve(1024);
-    auto az_bin = [](double az) {
-        double norm = (az + kPi) / kTwoPi;
-        norm -= std::floor(norm);
-        return std::clamp(static_cast<int>(norm * kNumAz), 0, kNumAz - 1);
-      };
-    for (const auto & point : *frame.cloud) {
-      const double rxy = std::hypot(point.x, point.y);
-      const double r = std::hypot(rxy, point.z);
-      if (!std::isfinite(r) || r < 0.25) {continue;}
-      if (rxy >= 1.2 && rxy <= 6.0 && point.z < -0.15) {
-        near_z.push_back(point.z);
-      }
-      const double el = std::atan2(point.z, rxy);
-      const double el_f = (el - kMinEl) * kElScale;
-      if (el_f < -0.5 || el_f > static_cast<double>(kNumEl) - 0.5) {continue;}
-      const int eb = std::clamp(static_cast<int>(std::lround(el_f)), 0, kNumEl - 1);
-      const int ab = az_bin(std::atan2(point.y, point.x));
-      float & slot = range_img[static_cast<size_t>(eb * kNumAz + ab)];
-      if (static_cast<float>(r) < slot) {slot = static_cast<float>(r);}
-    }
-
-    // 6-DoF 坡道/进楼下用当前关键帧近距地面相对高度保护地面点，不再写死绝对 world z
-    bool use_sensor_ground = false;
-    double min_dyn_z_sensor = -1e9;
-    if (near_z.size() >= 30) {
-      const size_t p5_idx = near_z.size() / 20;
-      std::nth_element(near_z.begin(), near_z.begin() + p5_idx, near_z.end());
-      min_dyn_z_sensor = near_z[p5_idx] + 0.12;
-      use_sensor_ground = true;
-    }
-
-    const Eigen::Vector3d sensor_pos = mapped_pose.translation();
-    const int64_t sx = static_cast<int64_t>(std::floor(sensor_pos.x() / voxel_leaf_));
-    const int64_t sy = static_cast<int64_t>(std::floor(sensor_pos.y() / voxel_leaf_));
-    const int64_t sz = static_cast<int64_t>(std::floor(sensor_pos.z() / voxel_leaf_));
-    const int64_t clear_cells = static_cast<int64_t>(std::ceil(kClearMaxRange / voxel_leaf_)) + 2;
-
-    const Eigen::Isometry3d sensor_from_world = mapped_pose.inverse();
-    const bool allow_sky_clear = frame.cloud->size() >= 100;
-    for (auto it = voxels_.begin(); it != voxels_.end(); ) {
-      if (it->second.keyframe_hits >= 4 ||
-        std::abs(it->first.x - sx) > clear_cells ||
-        std::abs(it->first.y - sy) > clear_cells ||
-        std::abs(it->first.z - sz) > clear_cells ||
-        incoming.count(it->first) > 0)
-      {
-        ++it;
-        continue;
-      }
-      const Eigen::Vector3d world_pt = it->second.sum / static_cast<double>(it->second.count);
-      if (!use_sensor_ground && world_pt.z() < kMinDynamicHeight) {
-        ++it;
-        continue;
-      }
-      const Eigen::Vector3d ps = sensor_from_world * world_pt;
-      if (use_sensor_ground && ps.z() < min_dyn_z_sensor) {
-        ++it;
-        continue;
-      }
-      const double r_vox = ps.norm();
-      if (r_vox < kClearMinRange || r_vox > kClearMaxRange) {
-        ++it;
-        continue;
-      }
-      const double el = std::atan2(ps.z(), std::hypot(ps.x(), ps.y()));
-      const double el_f = (el - kMinEl) * kElScale;
-      if (el_f < -0.5 || el_f > static_cast<double>(kNumEl) - 0.5) {
-        ++it;
-        continue;
-      }
-      const int eb = std::clamp(static_cast<int>(std::lround(el_f)), 0, kNumEl - 1);
-      const int ab = az_bin(std::atan2(ps.y(), ps.x()));
-      double r_min = std::numeric_limits<double>::infinity();
-      for (int da = -1; da <= 1; ++da) {
-        int a = (ab + da + kNumAz) % kNumAz;
-        r_min = std::min(r_min, static_cast<double>(range_img[static_cast<size_t>(eb * kNumAz + a)]));
-      }
-      // 真实稠密扫描在中高仰角允许开放天空 inf 射线清障；低仰角稀疏环区间仅认有限穿透，防误删静态低矮结构
-      const bool seen_through =
-        (std::isfinite(r_min) && r_min > r_vox + kVisibilityMargin) ||
-        (allow_sky_clear && el >= kSkyClearMinEl && !std::isfinite(r_min));
-      if (seen_through) {
-        ++it->second.clear_misses;
-        if (it->second.clear_misses >= 2 && it->second.clear_misses > it->second.keyframe_hits) {
-          it = voxels_.erase(it);
-          continue;
-        }
-      }
-      ++it;
-    }
+  if (!defer_projection_) {
+    projection_.grid.integrate(*frame.cloud, mapped_pose, incoming);
   }
 
   const double cum_dist = raw_odom_poses_.empty() ? 0.0 :
@@ -305,6 +188,21 @@ std::optional<LoopClosureEvent> MappingSession::consumeLastLoopEvent()
   auto ev = last_loop_event_;
   last_loop_event_.reset();
   return ev;
+}
+
+Matrix6d MappingSession::loopInformation(double fitness_rmse, const PoseGraphOptions & options)
+{
+  const double sigma = std::clamp(fitness_rmse, 0.06, 0.25);
+  Matrix6d info = Matrix6d::Zero();
+  info.diagonal().head<3>().setConstant(options.loop_translation_scale / (sigma * sigma));
+  // Rotation vector in the local lidar frame. On gate_01 the local z axis
+  // is approximately vertical. Keep the two tilt constraints independent.
+  info(3, 3) = info(4, 4) = 2000.0;
+  info(5, 5) = 2000.0 * options.loop_yaw_scale;
+  if (!info.allFinite() || info.diagonal().minCoeff() <= 0) {
+    throw std::invalid_argument("PGO loop information scales must be finite and positive");
+  }
+  return info;
 }
 
 void MappingSession::optimizeAndRebuild(const LoopMatch & match)
@@ -346,16 +244,8 @@ void MappingSession::optimizeAndRebuild(const LoopMatch & match)
   }
 
   for (const auto & lc : trial_loops) {
-    const double sigma_t = std::clamp(lc.fitness_rmse, 0.06, 0.25);
-    const double w_t = 1.0 / (sigma_t * sigma_t);
-    Matrix6d loop_info = Matrix6d::Zero();
-    loop_info(0, 0) = w_t;
-    loop_info(1, 1) = w_t;
-    loop_info(2, 2) = w_t;
-    loop_info(3, 3) = 2000.0;
-    loop_info(4, 4) = 2000.0;
-    loop_info(5, 5) = 2000.0;
-    edges.push_back(PoseGraphEdge{lc.from_id, lc.to_id, lc.relative_pose, loop_info, true});
+    edges.push_back(PoseGraphEdge{lc.from_id, lc.to_id, lc.relative_pose,
+      loopInformation(lc.fitness_rmse, pgo_options_), true});
   }
 
   const auto pgo_res = PoseGraphOptimizer::optimize(poses, edges, pgo_options_);
@@ -378,7 +268,7 @@ void MappingSession::optimizeAndRebuild(const LoopMatch & match)
   }
   map_from_odom_ = poses.back() * raw_odom_poses_.back().inverse();
 
-  rebuildVoxelMap();
+  if (!defer_projection_) {projection_.render(history(), max_voxels_);}
 
   last_loop_event_ = LoopClosureEvent{
     loop_closures_.size(),
@@ -390,88 +280,58 @@ void MappingSession::optimizeAndRebuild(const LoopMatch & match)
     pgo_res.iterations,
     pgo_res.converged,
     pgo_res.max_pose_correction_m,
-    voxels_.size(),
+    pgo_res.initial_cost,
+    pgo_res.final_cost,
   };
 }
 
-void MappingSession::rebuildVoxelMap()
+Cloud::Ptr MappingSession::Projection::render(const MapData & map, size_t limit)
 {
-  voxels_ = projectArchive(keyframes_, voxel_leaf_, max_voxels_, voxels_.size(), false);
-}
-
-MappingSession::Voxels MappingSession::projectArchive(
-  const std::vector<ArchivedKeyframe> & frames, double leaf, size_t limit, size_t reserve, bool strict)
-{
-  Voxels rebuilt;
-  rebuilt.reserve(std::min(limit, reserve + 4096));
-  const double inv_leaf = 1.0 / leaf;
-  Cloud kf_cloud;
-  for (const auto & kf : frames) {
-    kf_cloud.clear();
-    if (pcl::io::loadPCDFile((kf.directory / "cloud.pcd").string(), kf_cloud) != 0 || kf_cloud.empty()) {
-      if (strict) {throw std::runtime_error("Invalid archived cloud " + kf.directory.string());}
-      continue;
-    }
-    const Eigen::Matrix3d R = kf.pose.linear();
-    const Eigen::Vector3d t = kf.pose.translation();
-    for (const auto & pt : kf_cloud.points) {
-      const Eigen::Vector3d world = R * Eigen::Vector3d(pt.x, pt.y, pt.z) + t;
-      if (!world.allFinite() || (world.array().abs() * inv_leaf > 1e12).any()) {
-        if (strict) {throw std::runtime_error("Invalid archived point");}
-        continue;
-      }
-      const Index idx{
-        static_cast<int64_t>(std::floor(world.x() * inv_leaf)),
-        static_cast<int64_t>(std::floor(world.y() * inv_leaf)),
-        static_cast<int64_t>(std::floor(world.z() * inv_leaf)),
-      };
-      auto it = rebuilt.find(idx);
-      if (it == rebuilt.end()) {
-        if (rebuilt.size() >= limit) {
-          if (strict) {throw std::runtime_error("Archive exceeds map capacity");}
-          continue;
-        }
-        Cell cell;
-        cell.sum = world;
-        cell.count = 1;
-        cell.keyframe_hits = 1;
-        rebuilt.emplace(idx, cell);
-      } else {
-        it->second.sum += world;
-        ++it->second.count;
-      }
-    }
+  const auto root = map.keyframes.empty() ? fs::path{} : map.keyframes.front().directory;
+  const dynamic_voxel_mapping::Options options{
+    map.voxel_leaf, limit, map.remove_dynamic_voxels ?
+    dynamic_voxel_mapping::ClearingMode::FiniteReturns :
+    dynamic_voxel_mapping::ClearingMode::Disabled};
+  const auto & current_options = grid.options();
+  if (origin != root || revision != map.revision || grid.scanCount() > map.keyframes.size() ||
+    current_options.voxel_leaf != options.voxel_leaf ||
+    current_options.max_voxels != options.max_voxels || current_options.clearing != options.clearing)
+  {
+    grid = dynamic_voxel_mapping::VoxelMap(options);
+    revision = map.revision;
+    origin = root;
   }
-  return rebuilt;
+  Cloud cloud;
+  while (grid.scanCount() < map.keyframes.size()) {
+    const auto & kf = map.keyframes[grid.scanCount()];
+    cloud.clear();
+    if (pcl::io::loadPCDFile((kf.directory / "cloud.pcd").string(), cloud) != 0 || cloud.empty()) {
+      throw std::runtime_error("Invalid archived cloud " + kf.directory.string());
+    }
+    grid.addScan(cloud, kf.pose);
+  }
+  return grid.centroids(grid.scanCount() >= map.min_voxel_points ? map.min_voxel_points : 1);
 }
 
 Cloud::Ptr MappingSession::archiveCloud(const MapData & archive, size_t limit, uint64_t min_points)
 {
-  return centroids(projectArchive(archive.keyframes, archive.voxel_leaf, limit, 0, true),
-    archive.keyframes.size() >= min_points ? min_points : 1);
+  auto history = archive;
+  history.min_voxel_points = min_points;
+  return Projection{}.render(history, limit);
+}
+
+MapData MappingSession::history() const
+{
+  return {frame_, voxel_leaf_, nullptr, keyframes_, remove_dynamic_voxels_,
+    min_voxel_points_, loop_closures_.size()};
 }
 
 MapData MappingSession::data() const
 {
-  MapData result;
-  result.frame = frame_;
-  result.voxel_leaf = voxel_leaf_;
-  result.keyframes = keyframes_;
-  result.cloud = centroids(voxels_, keyframes_.size() >= min_voxel_points_ ? min_voxel_points_ : 1);
+  auto result = history();
+  result.cloud = defer_projection_ ? archiveCloud(result, max_voxels_, min_voxel_points_) :
+    projection_.grid.centroids(keyframes_.size() >= min_voxel_points_ ? min_voxel_points_ : 1);
   return result;
-}
-
-Cloud::Ptr MappingSession::centroids(const Voxels & voxels, uint64_t min_points)
-{
-  auto cloud = std::make_shared<Cloud>();
-  cloud->reserve(voxels.size());
-  for (const auto & entry : voxels) {
-    if (entry.second.count < min_points) {continue;}
-    const Eigen::Vector3d point = entry.second.sum / entry.second.count;
-    cloud->push_back(pcl::PointXYZ(point.x(), point.y(), point.z()));
-  }
-  if (cloud->empty() && !voxels.empty() && min_points > 1) {return centroids(voxels, 1);}
-  return cloud;
 }
 
 fs::path saveSnapshot(const MapData & data, const fs::path & destination)
@@ -508,7 +368,7 @@ fs::path saveSnapshot(const MapData & data, const fs::path & destination)
 }
 
 MapData loadMap(const fs::path & input, const std::string & fallback_frame, size_t max_points,
-  uint64_t min_points)
+  uint64_t min_points, bool remove_dynamic)
 {
   MapData result;
   result.frame = fallback_frame;
@@ -551,7 +411,10 @@ MapData loadMap(const fs::path & input, const std::string & fallback_frame, size
     throw std::runtime_error("Invalid map frame or voxel size");
   }
   if (archive) {
-    result.cloud = MappingSession::archiveCloud(result, max_points, min_points);
+    result.remove_dynamic_voxels = metadata["remove_dynamic_voxels"].as<bool>(remove_dynamic);
+    result.min_voxel_points = metadata["min_voxel_points"].as<uint64_t>(min_points);
+    if (result.min_voxel_points == 0) {throw std::runtime_error("Invalid minimum voxel count");}
+    result.cloud = MappingSession::archiveCloud(result, max_points, result.min_voxel_points);
     return result;
   }
   if (pcl::io::loadPCDFile((bundle ? path / "map.pcd" : path).string(), *result.cloud) != 0 ||

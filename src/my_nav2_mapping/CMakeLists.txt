@@ -55,6 +55,8 @@ function(use_system_usb target)
   set_property(TARGET ${target} APPEND PROPERTY INSTALL_RPATH "$ORIGIN/system_usb")
 endfunction()
 
+add_subdirectory(dynamic_voxel_mapping)
+
 add_library(mapping_session STATIC
   src/pose_graph_optimizer.cpp
   src/loop_closure_detector.cpp
@@ -66,7 +68,7 @@ target_include_directories(mapping_session SYSTEM PUBLIC
   ${PCL_INCLUDE_DIRS}
   ${small_gicp_SOURCE_DIR}/include
 )
-target_link_libraries(mapping_session ${PCL_LIBRARIES} Eigen3::Eigen yaml-cpp)
+target_link_libraries(mapping_session dynamic_voxel_mapping ${PCL_LIBRARIES} Eigen3::Eigen yaml-cpp)
 if(OpenMP_CXX_FOUND)
   target_link_libraries(mapping_session OpenMP::OpenMP_CXX)
 endif()
@@ -90,6 +92,8 @@ if(BUILD_TESTING)
   ament_add_gtest(test_mapping_session test/test_mapping_session.cpp)
   target_link_libraries(test_mapping_session mapping_session)
   use_system_usb(test_mapping_session)
+  ament_add_gtest(test_keyframe_queue test/test_keyframe_queue.cpp)
+  ament_target_dependencies(test_keyframe_queue my_nav2_interfaces)
   ament_add_gtest(test_pose_graph_optimizer test/test_pose_graph_optimizer.cpp)
   target_link_libraries(test_pose_graph_optimizer mapping_session)
   use_system_usb(test_pose_graph_optimizer)

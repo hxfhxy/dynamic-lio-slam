@@ -182,14 +182,46 @@ void LioFilter::propagate(const ImuSample & a, const ImuSample & b)
   trial_.covariance = F * trial_.covariance * F.transpose() + Q;
 }
 
+bool LioFilter::recoveryPrior(int64_t ns)
+{
+  // Require a fresh contiguous IMU tail. Never integrate across a long gap
+  // or treat the first returning sample as a stationary initialization.
+  const auto end = std::lower_bound(samples_.begin(), samples_.end(), ns,
+    [](const ImuSample & s, int64_t t) {return s.ns < t;});
+  if (end == samples_.end() || end == samples_.begin()) {return false;}
+  for (auto it = end; it->ns > ns - 50000000; --it) {
+    if (it == samples_.begin() || it->ns - (it-1)->ns > 50000000) {return false;}
+  }
+  trial_ = accepted_;
+  trial_.ns = ns;
+  const double dt = (ns - accepted_.ns) * 1e-9;
+  // Bounded seed in the SAME local frame. Only a successful plane update
+  // and the frontend motion gates can commit this provisional state.
+  trial_.pose.translation() += trial_.velocity * std::min(dt, 0.5);
+  rate_ = interpolate(*(end-1), *end, ns).gyro;
+  sample_dt_ = (end->ns - (end-1)->ns) * 1e-9;
+  // Discard stale motion/bias correlations, retain learned biases and gravity.
+  trial_.covariance.setZero();
+  trial_.covariance.bottomRightCorner<6,6>() = accepted_.covariance.bottomRightCorner<6,6>();
+  trial_.covariance.diagonal().segment<3>(9).array() += square(config_.gyro_walk) * dt;
+  trial_.covariance.diagonal().tail<3>().array() += square(config_.accel_walk) * dt;
+  trial_.covariance.diagonal().head<3>().setConstant(square(0.5));
+  trial_.covariance.diagonal().segment<3>(3).setConstant(square(0.2));
+  trial_.covariance.diagonal().segment<3>(6).setConstant(square(config_.initial_velocity_sigma));
+  recovering_ = true;
+  return true;
+}
+
 bool LioFilter::predict(int64_t ns, const Pose & imu_lidar)
 {
   history_.clear();
+  recovering_ = false;
   if (!covered(ns) || !imu_lidar.matrix().allFinite()) {return false;}
   imu_lidar_ = imu_lidar;
   if (!initialized_) {return initialize(ns);}
   trial_ = accepted_;
-  if (ns <= trial_.ns || samples_.front().ns > trial_.ns) {return false;}
+  if (ns <= trial_.ns) {return false;}
+  if (samples_.front().ns > trial_.ns) {return recoveryPrior(ns);}
   for (size_t k = 1; k < samples_.size() && trial_.ns < ns; ++k) {
     const auto & a = samples_[k-1];
     const auto & b = samples_[k];
@@ -198,7 +230,8 @@ bool LioFilter::predict(int64_t ns, const Pose & imu_lidar)
     // Only bridge a short gap with measured endpoints, and deweight the IMU
     // prior by allowing extra uncertainty in acceleration and angular rate.
     const auto gap = b.ns - a.ns;
-    if (gap > 200000000 || (gap > 50000000 && ns <= b.ns)) {return false;}
+    if (gap > 200000000) {return recoveryPrior(ns);}
+    if (gap > 50000000 && ns <= b.ns) {return false;}
     sample_dt_ = gap * 1e-9;
     propagate(interpolate(a, b, trial_.ns), interpolate(a, b, std::min(ns, b.ns)));
     if (gap > 50000000) {

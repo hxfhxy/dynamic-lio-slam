@@ -17,6 +17,8 @@ gt/*.txt
 *.db3
 *.pcd
 *.html
+# Source template for the standalone demo (generated replay HTML stays ignored)
+!src/my_nav2_mapping/dynamic_voxel_mapping/demo/viewer.html
 
 # 回放结果默认不入库，只保留少量示例预览
 results/*

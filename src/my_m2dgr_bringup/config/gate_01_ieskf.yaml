@@ -12,3 +12,12 @@ gicp_frontend:
     submap_radius: 15.0
     imu_bias_samples: 50
     lio_init_samples: 50
+
+cloud_mapper:
+  ros__parameters:
+    # 仅用于 gate_01 建图。倍率作用于信息矩阵，1.0 表示原始权重。
+    pgo_loop_translation_scale: 2.0
+    pgo_loop_yaw_scale: 0.02  # 雷达局部 Z 轴旋转，保留原有 roll / pitch 权重
+    pgo_initial_lambda: 0.00001
+    pgo_max_iterations: 25
+    loop_huber_delta: 2.0

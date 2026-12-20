@@ -877,6 +877,10 @@ private:
         }
       }
       lio_->commit();
+      if (lio_->recovering()) {
+        RCLCPP_INFO(get_logger(), "IESKF recovered after IMU gap at %.6f using local map, dt=%.3fs",
+          stamp.seconds(), dt);
+      }
       const auto & planes = lio_->lastPlanes();
       const auto & state = lio_->state();
       RCLCPP_INFO_THROTTLE(get_logger(), *get_clock(), 2000,

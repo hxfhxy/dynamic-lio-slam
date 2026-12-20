@@ -35,6 +35,10 @@ struct PoseGraphOptions
   double convergence_step{1e-5};
   // Huber 鲁棒核阈值（作用于加权马氏残差 sqrt(e^T * Info * e)），抑制偶发误回环
   double huber_delta{2.0};
+  // Multipliers of information (inverse variance) when constructing loop edges.
+  // Unit scales preserve the original graph for other datasets/frontends.
+  double loop_translation_scale{1.0};
+  double loop_yaw_scale{1.0};
 };
 
 struct PoseGraphResult

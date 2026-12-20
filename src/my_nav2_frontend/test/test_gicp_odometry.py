@@ -190,6 +190,23 @@ class GicpOdometryTest(unittest.TestCase):
                 self.assertTrue(np.all(np.linalg.eigvalsh(cov) > 0))
                 self.assertLess(cov[2, 2], 1.)
                 self.assertEqual(len(mapping_frames), 1)
+                # Drop IMU for 290 ms. A scan in the gap and then a bad
+                # registration must both leave odom and the submap untouched.
+                publisher.publish(cloud(10500000000, pose(.06, 0, 0)))
+                send_imu(60, 82)
+                publisher.publish(cloud(10700000000, pose(-12, 0, 0)))
+                spin_for(.25)
+                self.assertEqual(len(received), 2)
+                self.assertEqual(len(mapping_frames), 1)
+                publisher.publish(cloud(10800000000, pose(.09, 0, 0)))
+                wait_for(lambda: len(received) >= 3)
+                self.assertEqual(stamp_ns(received[-1]), 10800000000)
+                self.assertAlmostEqual(received[-1].pose.pose.position.x, .09, delta=.015)
+                send_imu(82, 92)
+                publisher.publish(cloud(10900000000, pose(.10, 0, 0)))
+                wait_for(lambda: len(received) >= 4)
+                self.assertEqual(stamp_ns(received[-1]), 10900000000)
+                self.assertAlmostEqual(received[-1].pose.pose.position.x, .10, delta=.015)
                 return
             deadline = time.monotonic() + 8
             while not received and time.monotonic() < deadline:

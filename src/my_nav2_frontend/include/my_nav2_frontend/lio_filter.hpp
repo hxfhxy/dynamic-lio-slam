@@ -84,6 +84,7 @@ public:
   bool covered(int64_t ns) const {return !samples_.empty() && samples_.back().ns >= ns;}
   // Only commit after the frontend accepts the entire frame, including its motion gates.
   bool predict(int64_t ns, const Pose & imu_lidar);
+  bool recovering() const {return recovering_;}
   // Build a nominal trajectory covering the entire scan around the predicted
   // reference. Requires measured IMU samples bracketing both ends.
   bool prepareDeskew(int64_t begin_ns, int64_t end_ns);
@@ -98,6 +99,7 @@ public:
 
 private:
   bool initialize(int64_t ns);
+  bool recoveryPrior(int64_t ns);
   void propagate(const ImuSample & a, const ImuSample & b);
   LioConfig config_;
   std::deque<ImuSample> samples_;
@@ -105,6 +107,7 @@ private:
   std::vector<Knot> history_;
   InertialState accepted_, trial_;
   bool initialized_{false};
+  bool recovering_{false};
   Vec3 gravity_{Vec3::Zero()};
   Pose imu_lidar_{Pose::Identity()};
   PlaneSystem last_planes_;

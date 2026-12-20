@@ -15,4 +15,11 @@ install(PROGRAMS
   DESTINATION lib/${PROJECT_NAME}
 )
 
+if(BUILD_TESTING)
+  find_package(ament_cmake_test REQUIRED)
+  find_package(Python3 REQUIRED COMPONENTS Interpreter)
+  ament_add_test(keyframe_ate
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test/test_keyframe_ate.py
+    GENERATE_RESULT_FOR_RETURN_CODE_ZERO TIMEOUT 30)
+endif()
 ament_package()

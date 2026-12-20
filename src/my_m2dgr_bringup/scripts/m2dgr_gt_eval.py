@@ -3,6 +3,7 @@
 
 import bisect
 import math
+import time
 from pathlib import Path
 
 import numpy as np
@@ -107,6 +108,7 @@ class M2DGRGroundTruthEvaluator(Node):
         super().__init__('m2dgr_gt_eval')
         self.gt_file = self.declare_parameter('gt_file', '').value
         self.output_traj = self.declare_parameter('output_traj', '').value
+        self.mapping_archive = self.declare_parameter('mapping_archive', '').value
         self.localizing = self.declare_parameter('localization_mode', False).value
         self.map_records = []
         odom_topic = self.declare_parameter('odom_topic', '/odom').value
@@ -285,11 +287,46 @@ class M2DGRGroundTruthEvaluator(Node):
             t = float(ps.header.stamp.sec) + float(ps.header.stamp.nanosec) * 1e-9
             p = ps.pose.position
             q = ps.pose.orientation
-            rot = quat_to_rot(q.x, q.y, q.z, q.w)
-            # /mapping/trajectory 为雷达系位姿 T_map_lidar，反算回底盘系 T_map_base 以与 /odom 及真值统一口径
-            base_pos = np.array([p.x, p.y, p.z], dtype=np.float64) - rot @ self.base_to_lidar_xyz
-            records.append((t, base_pos[0], base_pos[1], base_pos[2], q.x, q.y, q.z, q.w))
+            records.append(self._base_record(t, p.x, p.y, p.z, q.x, q.y, q.z, q.w))
         self.slam_records = records
+
+    def _base_record(self, t, x, y, z, qx, qy, qz, qw):
+        # Both live Path and the drained archive describe the lidar origin.
+        pos = np.array([x, y, z]) - quat_to_rot(qx, qy, qz, qw) @ self.base_to_lidar_xyz
+        return (t, *pos, qx, qy, qz, qw)
+
+    def _read_drained_path(self):
+        if self.localizing or not self.mapping_archive:
+            return
+        root = Path(self.mapping_archive)
+        if not (root / 'session.yaml').is_file():
+            return
+        final = root / 'trajectory_lidar_ns.txt'
+        deadline = time.monotonic() + 90
+        try:
+            while not final.is_file():
+                if time.monotonic() >= deadline:
+                    raise TimeoutError('mapping drain timed out')
+                time.sleep(0.05)
+            records = []
+            previous = -1
+            for line in final.read_text().splitlines():
+                stamp, *values = line.split()
+                ns = int(stamp)
+                pose = list(map(float, values))
+                if ns <= previous or len(pose) != 7 or not all(map(math.isfinite, pose)):
+                    raise ValueError('invalid archived pose')
+                # Use exactly the same conversion as the live Odometry/Path callbacks.
+                # Multiplying the epoch nanoseconds by 1e-9 can differ by one float ULP.
+                sec, nsec = divmod(ns, 10**9)
+                records.append(self._base_record(sec + nsec * 1e-9, *pose))
+                previous = ns
+            if len(records) < len(self.slam_records):
+                raise ValueError('drained path shorter than live path')
+            self.slam_records = records
+            print(f'[M2DGR Eval] drained trajectory kfs={len(records)}', flush=True)
+        except (OSError, ValueError) as exc:
+            print(f'[M2DGR Eval WARNING] {exc}, using last live trajectory', flush=True)
 
     def _eval_records(self, records, gt_query_offset_sec=0.0):
         if not self.gt_stamps or len(records) < 5:
@@ -325,6 +362,19 @@ class M2DGRGroundTruthEvaluator(Node):
             float(np.sqrt(np.mean(errz ** 2))),
             float(np.max(err3)),
         )
+
+    def _paired_keyframe_stats(self):
+        """Compare the same lidar timestamps, with separate fixed-scale SE(3) fits."""
+        if self.localizing or not self.gt_stamps or not self.slam_records:
+            return None
+        by_stamp = {rec[0]: rec for rec in self.est_records}
+        after = [rec for rec in self.slam_records if rec[0] in by_stamp]
+        before = [by_stamp[rec[0]] for rec in after]
+        raw = self._eval_records(before)
+        optimized = self._eval_records(after)
+        if raw is None or optimized is None:
+            return None
+        return raw, optimized
 
     def _save_traj(self):
         if not self.output_traj:
@@ -363,6 +413,11 @@ class M2DGRGroundTruthEvaluator(Node):
                 sk, s3, s2, sz, smax = slam_stats
                 label = f'Map localization({sk} poses)' if self.localizing else f'SLAM({sk} KFs)'
                 slam_suffix = f' || {label} RMSE={s3:.3f}m (XY={s2:.3f}m, Z={sz:.3f}m, max={smax:.3f}m)'
+            paired = self._paired_keyframe_stats()
+            if paired:
+                raw, optimized = paired
+                slam_suffix += (f' || same {raw[0]} KFs RMSE '
+                                f'{raw[1]:.5f}m -> {optimized[1]:.5f}m')
             self.get_logger().info(
                 f'[M2DGR Eval] poses={len(self.est_records)} matched={len(self.matched_est)} '
                 f'dist={self.path_length:.2f}m | Odom RMSE={ate3:.3f}m (XY={ate2:.3f}m, max={max3:.3f}m)'
@@ -375,6 +430,7 @@ class M2DGRGroundTruthEvaluator(Node):
             )
 
     def finalize(self):
+        self._read_drained_path()
         self._save_traj()
         if len(self.matched_est) >= 5:
             ate3, ate2, max3 = umeyama_se3_ate(
@@ -392,6 +448,17 @@ class M2DGRGroundTruthEvaluator(Node):
             print(
                 f'[M2DGR Eval Final] {label}={sk} | '
                 f'SE3 ATE RMSE={s3:.3f}m (XY={s2:.3f}m, Z={sz:.3f}m, max={smax:.3f}m)',
+                flush=True,
+            )
+        paired = self._paired_keyframe_stats()
+        if paired:
+            raw, optimized = paired
+            print(
+                f'[M2DGR Eval Final] (Same keyframes) matched={raw[0]}/{len(self.slam_records)} '
+                f'odom -> SLAM | SE3 ATE RMSE={raw[1]:.6f}m -> {optimized[1]:.6f}m '
+                f'XY={raw[2]:.6f}m -> {optimized[2]:.6f}m '
+                f'Z={raw[3]:.6f}m -> {optimized[3]:.6f}m '
+                f'max={raw[4]:.6f}m -> {optimized[4]:.6f}m',
                 flush=True,
             )
         if self.gt_diagnostic_offset_sec != 0.0:

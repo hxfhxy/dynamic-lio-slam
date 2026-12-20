@@ -31,16 +31,21 @@ def _launch_setup(context):
     params_file = params_override or str(default_params)
     bag_path = LaunchConfiguration('bag').perform(context).strip()
     frontend_params = [params_file]
+    mapper_params = [params_file]
     if not params_override and not is_kitti and Path(bag_path).name == 'gate_01_ros2':
         selected_frontend = frontend
         if not selected_frontend:
             selected_frontend = yaml.safe_load(default_params.read_text())[
                 'gicp_frontend']['ros__parameters'].get('frontend', 'gicp')
         if selected_frontend == 'ieskf':
-            frontend_params.append(str(config_dir / 'gate_01_ieskf.yaml'))
+            preset = str(config_dir / 'gate_01_ieskf.yaml')
+            frontend_params.append(preset)
+            mapper_params.append(preset)
     gt_file = LaunchConfiguration('gt_file').perform(context).strip()
     output_traj = LaunchConfiguration('output_traj').perform(context).strip()
     archive_dir = LaunchConfiguration('archive_dir').perform(context).strip()
+    if archive_dir:
+        archive_dir = str(Path(archive_dir).expanduser().resolve())
     reference = LaunchConfiguration('load_path').perform(context).strip()
     if not reference:
         reference = yaml.safe_load(Path(params_file).read_text()).get(
@@ -120,9 +125,10 @@ def _launch_setup(context):
             package='my_nav2_mapping',
             executable='cloud_mapper',
             name='cloud_mapper',
+            # Allow the mapper to drain numbered frames and finish the last PCD.
+            sigterm_timeout='120',
             on_exit=Shutdown(reason='Map server stopped'),
-            parameters=[
-                params_file,
+            parameters=mapper_params + [
                 {
                     'use_sim_time': True,
                     'archive_directory': archive_dir,
@@ -164,11 +170,14 @@ def _launch_setup(context):
                 package='my_m2dgr_bringup',
                 executable='m2dgr_gt_eval.py',
                 name='m2dgr_gt_eval',
+                sigterm_timeout='100',
                 parameters=[
                     {
                         'use_sim_time': True,
                         'gt_file': gt_file,
                         'output_traj': output_traj,
+                        'mapping_archive': archive_dir if (
+                            archive_dir and not reference and not Path(archive_dir).exists()) else '',
                         'odom_topic': '/odom',
                         'slam_path_topic': '/mapping/trajectory',
                         'localization_mode': bool(reference),

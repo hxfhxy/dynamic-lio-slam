@@ -1,11 +1,16 @@
 #include "my_nav2_mapping/map_localizer.hpp"
 #include "global_pose_publisher.hpp"
+#include "keyframe_queue.hpp"
 
 #include <chrono>
 #include <cmath>
+#include <fstream>
+#include <iomanip>
+#include <iostream>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
+#include <pcl/io/pcd_io.h>
 #include "geometry_msgs/msg/pose_with_covariance_stamped.hpp"
 #include "std_msgs/msg/string.hpp"
 #include "tf2_ros/buffer.h"
@@ -39,7 +44,7 @@ public:
     const double rate = declare_parameter("publish_rate", 1.0);
     const auto archive = declare_parameter<std::string>("archive_directory", "");
     const auto load = declare_parameter<std::string>("load_path", "");
-    const bool remove_dynamic = declare_parameter("remove_dynamic_voxels", true);
+    remove_dynamic_ = declare_parameter("remove_dynamic_voxels", true);
     const int64_t min_voxel_points = declare_parameter("min_voxel_points", 1);
 
     const bool enable_loop_closure = declare_parameter("enable_loop_closure", false);
@@ -65,6 +70,9 @@ public:
     PoseGraphOptions pgo_opts;
     pgo_opts.max_iterations = static_cast<int>(declare_parameter("pgo_max_iterations", 25));
     pgo_opts.huber_delta = declare_parameter("loop_huber_delta", 2.0);
+    pgo_opts.initial_lambda = declare_parameter("pgo_initial_lambda", pgo_opts.initial_lambda);
+    pgo_opts.loop_translation_scale = declare_parameter("pgo_loop_translation_scale", 1.0);
+    pgo_opts.loop_yaw_scale = declare_parameter("pgo_loop_yaw_scale", 1.0);
 
     if (limit < 1 || !std::isfinite(rate) || rate <= 0 || frame_.empty() || min_voxel_points < 1) {
       throw std::invalid_argument("Invalid mapper capacity, publishing rate, min_voxel_points or frame");
@@ -112,15 +120,26 @@ public:
       "/mapping/loop_edges", rclcpp::QoS(1).transient_local());
     if (load.empty()) {
       session_ = std::make_unique<MappingSession>(
-        frame_, leaf, max_points_, archive, remove_dynamic,
-        static_cast<uint64_t>(min_voxel_points), enable_loop_closure, loop_cfg, pgo_opts);
+        frame_, leaf, max_points_, archive, remove_dynamic_,
+        static_cast<uint64_t>(min_voxel_points), enable_loop_closure, loop_cfg, pgo_opts, true);
+      queue_ = std::make_unique<KeyframeQueue>(
+        [this](const Observation::SharedPtr & msg) {onKeyframe(msg);});
+      input_group_ = create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
+      rclcpp::SubscriptionOptions options;
+      options.callback_group = input_group_;
       input_ = create_subscription<my_nav2_interfaces::msg::MappingKeyframe>(
         "/frontend/mapping_keyframe", rclcpp::QoS(200).transient_local(),
-        std::bind(&CloudMapper::onKeyframe, this, std::placeholders::_1));
+        [this](Observation::SharedPtr msg) {queue_->push(std::move(msg));}, options);
       if (global_pose_) {global_pose_->set(session_->mapFromOdom());}
       status("mapping");
       RCLCPP_INFO(get_logger(), "3D mapping in %s (loop_closure=%s); keyframes archived at %s",
         frame_.c_str(), enable_loop_closure ? "ON" : "OFF", session_->directory().c_str());
+      if (enable_loop_closure) {
+        RCLCPP_INFO(get_logger(),
+          "PGO loop information scales: translation=%g yaw=%g | lambda=%g Huber=%g iterations=%d",
+          pgo_opts.loop_translation_scale, pgo_opts.loop_yaw_scale, pgo_opts.initial_lambda,
+          pgo_opts.huber_delta, pgo_opts.max_iterations);
+      }
     } else {
       loadReference(load);
     }
@@ -129,16 +148,13 @@ public:
       [this](const std::shared_ptr<my_nav2_interfaces::srv::MapFile::Request> request,
       std::shared_ptr<my_nav2_interfaces::srv::MapFile::Response> response) {
         try {
-          MapData snapshot;
+          if (queue_) {queue_->flush();}
+          auto snapshot = currentMap();
           std::filesystem::path destination(request->path);
-          {
-            std::lock_guard<std::mutex> lock(state_mutex_);
-            snapshot = loaded_ ? data_ : session_->data();
-            if (destination.empty()) {
-              if (!session_) {throw std::invalid_argument("Specify a new snapshot directory");}
-              destination = session_->directory() / "snapshots" /
-                ("map_" + std::to_string(snapshot.keyframes.size()));
-            }
+          if (destination.empty()) {
+            if (!session_) {throw std::invalid_argument("Specify a new snapshot directory");}
+            destination = session_->directory() / "snapshots" /
+              ("map_" + std::to_string(snapshot.keyframes.size()));
           }
           // 快照数据独立；压缩 / 复制在单独回调组执行，不阻塞新关键帧融合。
           response->message = saveSnapshot(snapshot, destination).string();
@@ -166,6 +182,38 @@ public:
       std::bind(&CloudMapper::publishMap, this));
   }
 
+  void finish()
+  {
+    if (!queue_ || !session_) {return;}
+    queue_->close();
+    const auto root = session_->directory();
+    const auto & history = session_->keyframes();
+    std::cout << "[Mapping drain] received=" << queue_->received()
+              << " archived=" << history.size() << " pending=" << queue_->backlog()
+              << " peak=" << queue_->peak() << " paused=" << paused_ << std::endl;
+    // Write the final lidar trajectory atomically before the more expensive
+    // projection. The evaluator may already have shut down its DDS context.
+    std::ofstream out;
+    out.exceptions(std::ios::failbit | std::ios::badbit);
+    out.open(root / ".trajectory.tmp");
+    out << std::setprecision(17);
+    for (const auto & f : history) {
+      const Eigen::Quaterniond q(f.pose.rotation());
+      out << f.stamp_ns << ' ' << f.pose.translation().transpose() << ' '
+          << q.coeffs().transpose() << '\n';
+    }
+    out.close();
+    std::filesystem::rename(root / ".trajectory.tmp", root / "trajectory_lidar_ns.txt");
+    if (history.empty()) {return;}
+    const auto final = currentMap();
+    if (!final.cloud || final.cloud->empty() ||
+      pcl::io::savePCDFileBinaryCompressed((root / ".map.tmp.pcd").string(), *final.cloud) != 0)
+    {throw std::runtime_error("Cannot finalize archive map.pcd");}
+    std::filesystem::rename(root / ".map.tmp.pcd", root / "map.pcd");
+    std::cout << "[Mapping final] keyframes=" << history.size() << " points="
+              << final.cloud->size() << " path=" << (root / "map.pcd") << std::endl;
+  }
+
 private:
   using InitialPose = geometry_msgs::msg::PoseWithCovarianceStamped;
   using Observation = my_nav2_interfaces::msg::MappingKeyframe;
@@ -187,7 +235,7 @@ private:
       std::filesystem::exists(path.parent_path() / "metadata.yaml"))
     {path = std::filesystem::absolute(path).parent_path();}
     // Build and validate the entire new index before stopping a running session.
-    auto next = loadMap(path, frame_, max_points_, min_points_);
+    auto next = loadMap(path, frame_, max_points_, min_points_, remove_dynamic_);
     std::unique_ptr<MapLocalizer> localizer;
     if (localize_on_load_) {
       localizer = std::make_unique<MapLocalizer>(next, loc_config_);
@@ -195,9 +243,12 @@ private:
       // but never identify that historical frame with the live odometry origin.
       next.frame = frame_;
     }
+    if (queue_) {queue_->close();}
+    std::lock_guard projection_lock(projection_mutex_);
     std::lock_guard<std::mutex> lock(state_mutex_);
     if (global_pose_) {global_pose_->set(std::nullopt);}
     session_.reset();
+    projection_ = MappingSession::Projection{};
     data_ = std::move(next);
     localizer_ = std::move(localizer);
     loaded_ = cache_dirty_ = true;
@@ -205,6 +256,7 @@ private:
     initial_base_.reset();
     path_message_.poses.clear();
     if (localizer_) {
+      publishPath({}, frame_, now());
       // Do not consume transient historical samples when switching maps mid-run.
       input_ = create_subscription<Observation>("/frontend/mapping_keyframe", 2,
         std::bind(&CloudMapper::onKeyframe, this, std::placeholders::_1));
@@ -276,10 +328,13 @@ private:
 
   void onKeyframe(const my_nav2_interfaces::msg::MappingKeyframe::SharedPtr msg)
   {
-    bool loop_triggered = false;
     {
       std::lock_guard<std::mutex> lock(state_mutex_);
       if ((loaded_ && !localizer_) || paused_) {return;}
+      if (msg->header.stamp.sec < 0 || msg->header.stamp.nanosec >= 1000000000u) {
+        RCLCPP_ERROR(get_logger(), "Keyframe %lu rejected: invalid timestamp", msg->id);
+        return;
+      }
       const int64_t stamp = rclcpp::Time(msg->header.stamp).nanoseconds();
       if (session_ && msg->id < session_->keyframes().size() &&
         session_->keyframes()[msg->id].stamp_ns == stamp) {return;}
@@ -326,33 +381,37 @@ private:
         }
         session_->add(keyframe);
         cache_dirty_ = true;
-        if (const auto ev = session_->consumeLastLoopEvent()) {
-          if (global_pose_) {global_pose_->set(session_->mapFromOdom(), stamp);}
-          loop_triggered = true;
-          RCLCPP_INFO(
-            get_logger(),
-            "[LOOP CLOSURE #%zu] KF %zu -> KF %zu | sc=%.3f inliers=%.1f%% rmse=%.3fm | "
-            "PGO iters=%d converged=%s max_corr=%.3fm | rebuilt voxels=%zu",
-            ev->loop_count, ev->to_id, ev->from_id, ev->sc_distance,
-            ev->inlier_ratio * 100.0, ev->fitness_rmse,
-            ev->pgo_iterations, ev->pgo_converged ? "true" : "false",
-            ev->max_pose_correction_m, ev->rebuilt_voxels);
-        } else {
-          RCLCPP_INFO_THROTTLE(get_logger(), *get_clock(), 2000,
-            "3D map: %zu archived keyframes, %zu voxels", session_->keyframes().size(), session_->pointCount());
-        }
       } catch (const std::invalid_argument & ex) {
         RCLCPP_ERROR(get_logger(), "Keyframe %lu rejected: %s", msg->id, ex.what());
-      } catch (const std::runtime_error & ex) {
-        paused_ = true;
-          RCLCPP_ERROR(get_logger(), "3D mapping paused at keyframe %lu: %s", msg->id, ex.what());
+        return;
       } catch (const std::exception & ex) {
         paused_ = true;
         RCLCPP_ERROR(get_logger(), "3D mapping paused at keyframe %lu: %s", msg->id, ex.what());
+        return;
       }
-    }
-    if (loop_triggered) {
-      publishMap();
+      if (!rclcpp::ok()) {return;}
+      try {
+        publishPath(session_->keyframes(), frame_, now());
+        if (const auto ev = session_->consumeLastLoopEvent()) {
+          if (global_pose_) {global_pose_->set(session_->mapFromOdom(), stamp);}
+          publishLoopMarkers(now());
+          RCLCPP_INFO(
+            get_logger(),
+            "[LOOP CLOSURE #%zu] KF %zu -> KF %zu | sc=%.3f inliers=%.1f%% rmse=%.3fm | "
+            "PGO iters=%d converged=%s max_corr=%.3fm cost=%.6g->%.6g | pending=%zu",
+            ev->loop_count, ev->to_id, ev->from_id, ev->sc_distance,
+            ev->inlier_ratio * 100.0, ev->fitness_rmse,
+            ev->pgo_iterations, ev->pgo_converged ? "true" : "false",
+            ev->max_pose_correction_m, ev->initial_cost, ev->final_cost, queue_->backlog() - 1);
+        } else {
+          RCLCPP_INFO_THROTTLE(get_logger(), *get_clock(), 2000,
+            "3D map: %zu archived keyframes, pending=%zu", session_->keyframes().size(),
+            queue_->backlog() - 1);
+        }
+      } catch (const std::exception & ex) {
+        // A DDS shutdown racing publish() must never pause the archive worker.
+        if (rclcpp::ok()) {RCLCPP_ERROR(get_logger(), "Path publication failed: %s", ex.what());}
+      }
     }
   }
 
@@ -407,37 +466,69 @@ private:
     loop_marker_pub_->publish(arr);
   }
 
+  void publishPath(const std::vector<ArchivedKeyframe> & frames,
+    const std::string & frame_id, const rclcpp::Time & stamp)
+  {
+    path_message_.poses.clear();
+    path_message_.header.frame_id = frame_id;
+    path_message_.header.stamp = stamp;
+    for (const auto & frame : frames) {
+      geometry_msgs::msg::PoseStamped pose;
+      pose.header.frame_id = frame_id;
+      pose.header.stamp = rclcpp::Time(frame.stamp_ns, RCL_ROS_TIME);
+      pose.pose = tf2::toMsg(frame.pose);
+      path_message_.poses.push_back(pose);
+    }
+    path_pub_->publish(path_message_);
+  }
+
+  MapData currentMap()
+  {
+    // Projection and saving share one incremental grid. Only copy the pose
+    // history while holding the ingestion lock; cloud.pcd is immutable.
+    std::lock_guard projection_lock(projection_mutex_);
+    MapData result;
+    {
+      std::lock_guard lock(state_mutex_);
+      if (loaded_ || (data_.cloud && data_.keyframes.size() == session_->keyframes().size())) {
+        return data_;
+      }
+      result = session_->history();
+    }
+    result.cloud = projection_.render(result, max_points_);
+    {
+      std::lock_guard lock(state_mutex_);
+      data_ = result;
+    }
+    return result;
+  }
+
   void publishMap()
   {
-    std::lock_guard<std::mutex> lock(state_mutex_);
-    if (loaded_ && !cache_dirty_) {return;}  // transient_local keeps the immutable map available
-    if (!loaded_ && session_->pointCount() == 0) {return;}
-    if (cache_dirty_) {
-      if (!loaded_) {data_ = session_->data();}
-      pcl::toROSMsg(*data_.cloud, map_message_);
-      map_message_.header.frame_id = data_.frame;
-      if (!localizer_) {
-        path_message_.poses.clear();
-        for (const auto & frame : data_.keyframes) {
-          geometry_msgs::msg::PoseStamped pose;
-          pose.header.frame_id = data_.frame;
-          pose.header.stamp = rclcpp::Time(frame.stamp_ns, RCL_ROS_TIME);
-          pose.pose = tf2::toMsg(frame.pose);
-          path_message_.poses.push_back(pose);
-        }
-      }
-      cache_dirty_ = false;
+    {
+      std::lock_guard lock(state_mutex_);
+      if (!cache_dirty_ || (session_ && session_->keyframes().empty())) {return;}
     }
-    const rclcpp::Time stamp = now();
-    map_message_.header.stamp = stamp;
-    path_message_.header = map_message_.header;
-    map_pub_->publish(map_message_);
-    path_pub_->publish(path_message_);
-    publishLoopMarkers(stamp);
+    try {
+      const auto result = currentMap();
+      sensor_msgs::msg::PointCloud2 message;
+      pcl::toROSMsg(*result.cloud, message);
+      message.header.frame_id = result.frame;
+      message.header.stamp = now();
+      std::lock_guard lock(state_mutex_);
+      // A load or a new PGO revision may have superseded this projection.
+      if (!rclcpp::ok() || result.cloud != data_.cloud ||
+        (session_ && session_->loopClosures().size() != result.revision)) {return;}
+      map_pub_->publish(message);
+      if (loaded_ && !localizer_) {publishPath(result.keyframes, result.frame, now());}
+      cache_dirty_ = session_ && session_->keyframes().size() != result.keyframes.size();
+    } catch (const std::exception & e) {
+      RCLCPP_ERROR(get_logger(), "Map projection failed: %s", e.what());
+    }
   }
 
   std::string frame_, odom_frame_, base_frame_, status_;
-  bool localize_on_load_{false};
+  bool localize_on_load_{false}, remove_dynamic_{false};
   uint64_t min_points_{1};
   LocalizationConfig loc_config_;
   std::unique_ptr<MapLocalizer> localizer_;
@@ -454,7 +545,9 @@ private:
   MapData data_;
   std::mutex state_mutex_;
   rclcpp::CallbackGroup::SharedPtr io_group_;
-  sensor_msgs::msg::PointCloud2 map_message_;
+  rclcpp::CallbackGroup::SharedPtr input_group_;
+  std::mutex projection_mutex_;
+  MappingSession::Projection projection_;
   nav_msgs::msg::Path path_message_;
   rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr map_pub_;
   rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr path_pub_;
@@ -463,6 +556,8 @@ private:
   rclcpp::Service<my_nav2_interfaces::srv::MapFile>::SharedPtr save_, load_;
   int64_t timeout_ns_;
   rclcpp::TimerBase::SharedPtr timer_, watchdog_;
+  // Destroy first, so a worker cannot outlive the state it accesses.
+  std::unique_ptr<KeyframeQueue> queue_;
 };
 }  // namespace my_nav2_mapping
 
@@ -471,9 +566,10 @@ int main(int argc, char ** argv)
   rclcpp::init(argc, argv);
   try {
     auto node = std::make_shared<my_nav2_mapping::CloudMapper>();
-    rclcpp::executors::MultiThreadedExecutor executor(rclcpp::ExecutorOptions(), 2);
+    rclcpp::executors::MultiThreadedExecutor executor(rclcpp::ExecutorOptions(), 4);
     executor.add_node(node);
     executor.spin();
+    node->finish();
   } catch (const std::exception & ex) {
     RCLCPP_ERROR(rclcpp::get_logger("cloud_mapper"), "%s", ex.what());
     rclcpp::shutdown();

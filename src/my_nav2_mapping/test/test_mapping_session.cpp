@@ -1,4 +1,5 @@
 #include "my_nav2_mapping/mapping_session.hpp"
+#include <algorithm>
 #include <cstdlib>
 #include <fstream>
 #include <limits>
@@ -31,6 +32,29 @@ protected:
   }
   fs::path directory;
 };
+
+TEST_F(MappingTest, LoopInformationScalesOnlyRequestedAxesAndValidatesBeforeArchiving)
+{
+  PoseGraphOptions opt;
+  const auto legacy = MappingSession::loopInformation(0.2, opt);
+  EXPECT_NEAR(legacy(0, 0), 25.0, 1e-10);
+  EXPECT_DOUBLE_EQ(legacy(5, 5), 2000.0);
+  opt.loop_translation_scale = 2.0;
+  opt.loop_yaw_scale = 0.02;
+  const auto tuned = MappingSession::loopInformation(0.2, opt);
+  Matrix6d expected = Matrix6d::Zero();
+  expected.diagonal() << 50.0, 50.0, 50.0, 2000.0, 2000.0, 40.0;
+  EXPECT_TRUE(tuned.isApprox(expected));
+  EXPECT_NEAR(MappingSession::loopInformation(0.01, opt)(1, 1), 2.0 / (.06 * .06), 1e-10);
+  EXPECT_DOUBLE_EQ(MappingSession::loopInformation(0.50, opt)(2, 2), 32.0);
+  opt.loop_yaw_scale = 0.0;
+  EXPECT_THROW(MappingSession("map", .1, 100, directory / "bad", false, 1, true, {}, opt),
+    std::invalid_argument);
+  EXPECT_FALSE(fs::exists(directory / "bad"));
+  opt.loop_yaw_scale = 1.0;
+  opt.loop_translation_scale = std::numeric_limits<double>::quiet_NaN();
+  EXPECT_THROW(MappingSession::loopInformation(.1, opt), std::invalid_argument);
+}
 
 TEST_F(MappingTest, KeepsFullThreeDimensionalPoseAndVoxelCentroids)
 {
@@ -140,7 +164,7 @@ TEST_F(MappingTest, RemovesDynamicObstacleVoxelsSeenThroughByLaterKeyframes)
       auto cloud = std::make_shared<Cloud>();
       // Static wall at x=4.0m
       for (double y = -1.0; y <= 1.001; y += 0.1) {
-        for (double z = 0.0; z <= 0.8; z += 0.1) {
+        for (double z = 0.0; z <= 1.2; z += 0.1) {
           cloud->push_back(pcl::PointXYZ(4.0f, static_cast<float>(y), static_cast<float>(z)));
         }
       }
@@ -166,6 +190,65 @@ TEST_F(MappingTest, RemovesDynamicObstacleVoxelsSeenThroughByLaterKeyframes)
   }
   EXPECT_EQ(ped_voxels, 0);
   EXPECT_GT(wall_voxels, 20);
+}
+
+TEST_F(MappingTest, MissingReturnsDoNotEraseHistoricalStructure)
+{
+  MappingSession session("map", .05, 10000, directory / "live", true);
+  for (int i = 0; i < 3; ++i) {
+    auto kf = frame(i);
+    auto scan = std::make_shared<Cloud>();
+    for (int y = -20; y <= 20; ++y) {
+      for (int z = 0; z < 8; ++z) {scan->emplace_back(-4.f, y*.1f, z*.1f);}
+    }
+    if (i == 0) {scan->emplace_back(2.f, 0.f, .2f);}
+    kf.cloud = scan;
+    session.add(kf);
+  }
+  const auto live = session.data();
+  const auto loaded = loadMap(session.directory(), "map", 10000);
+  for (const auto & result : {live, loaded}) {
+    EXPECT_EQ(std::count_if(result.cloud->begin(), result.cloud->end(),
+      [](const auto & p) {return p.x > 1.f;}), 1);
+  }
+}
+
+TEST_F(MappingTest, DynamicClearingSurvivesReprojectionSnapshotAndArchiveReload)
+{
+  for (bool clear : {false, true}) {
+    const auto root = directory / (clear ? "filtered" : "raw");
+    MappingSession session("map", .05, 10000, root / "archive", clear, 2);
+    MappingSession::Projection projection;
+    for (int i = 0; i < 5; ++i) {
+      auto kf = frame(i);
+      auto scan = std::make_shared<Cloud>();
+      for (int y = -10; y <= 10; ++y) {
+        for (int z = 0; z < 9; ++z) {scan->emplace_back(4.f, y*.1f, z*.1f);}
+      }
+      if (i < 2) {scan->emplace_back(2.01f, .01f, .31f);}
+      if (!i) {scan->emplace_back(8.1f, 1.5f, .2f);}
+      kf.cloud = scan;
+      session.add(kf);
+      EXPECT_EQ(projection.render(session.history(), 10000)->size(), session.data().cloud->size());
+    }
+    const auto live = session.data();
+    const auto saved = loadMap(saveSnapshot(live, root / "snapshot"), "map", 10000);
+    // Conflicting caller defaults cannot override recorded session settings.
+    const auto reloaded = loadMap(root / "archive", "map", 10000, 1, !clear);
+    for (const auto & map : {live, saved, reloaded}) {
+      ASSERT_EQ(map.cloud->size(), 189u + !clear);
+      EXPECT_EQ(std::count_if(map.cloud->begin(), map.cloud->end(),
+        [](const auto & p) {return p.x < 3;}), clear ? 0 : 1);
+    }
+    // A PGO change invalidates the previous projection even at equal frame count.
+    auto revised = session.history();
+    ++revised.revision;
+    for (auto & k : revised.keyframes) {k.pose.translation().x() -= 9.17;}
+    const auto rebuilt = projection.render(revised, 10000);
+    ASSERT_EQ(rebuilt->size(), live.cloud->size());
+    EXPECT_EQ(std::count_if(rebuilt->begin(), rebuilt->end(),
+      [](const auto & p) {return p.x < -6;}), clear ? 0 : 1);
+  }
 }
 
 TEST_F(MappingTest, FiltersSingleHitStrayVoxelsWhenMinVoxelPointsConfigured)

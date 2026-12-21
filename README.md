@@ -42,14 +42,14 @@
   - 可选 `ieskf` 使用陀螺仪与加速度计传播状态，直接用点到局部平面的残差进行迭代误差状态更新。前端跳过 GICP 位姿求解，后端仍可用 GICP 验证回环。
 - **三道防线在线动态去重影（纯几何、无需深度学习检测）**
   1. **源头拦截**：`StaticDynamicFilter`（参考 [Dynablox](https://github.com/ethz-asl/dynablox) 3×3×3 腐蚀自由空间一致性 + 2D 网格聚类 + 多帧质心速度跟踪与折返记忆）实时输出 `/dynamic_clusters` 圆柱包络，前端在写入局部子图和建图关键帧前直接剥离动态点；
-  2. **事后擦除**：`MappingSession` 使用 [Dynamic Voxel Mapping](src/my_nav2_mapping/dynamic_voxel_mapping/) 模块构建 360×24 球面深度图，只有实际有限回波反复穿透历史体素才累计清障证据，未测量到的方向保留历史观测。闭环重建和归档加载复用同一实现。独立模块包含可重复的带移动行人、推车和静态缺测标牌的三维激光演示。
+  2. **事后擦除**：`MappingSession` 使用 [Dynamic Voxel Mapping](src/my_nav2_mapping/dynamic_voxel_mapping/) 模块（核心算法已独立发布于 [hxfhxy/dynamic-voxel-mapping](https://github.com/hxfhxy/dynamic-voxel-mapping)）构建 360×24 球面深度图，只有实际有限回波反复穿透历史体素才累计清障证据，未测量到的方向保留历史观测。闭环重建和归档加载复用同一实现。
   3. **飞点抑制**：`min_voxel_points: 2` 过滤仅被单次命中的孤立噪点，同时保证首帧不空白。
 - **手写 6-DoF 闭环后端与全局地图重建（零外部图优化依赖）**
   - **回环检测**：2D XY 漂移有界半径召回（免疫垂向 Z 漂移）+ 手写 **Scan Context**（20×60 极坐标描述子，支持反向重访与 0~360° 偏航角初值）+ 候选帧 ±5 局部子图 `small_gicp` 精配准 + 欧氏内点率 / RMSE / 倾角三重门控；
   - **6-DoF SE(3) 位姿图优化（PGO）**：纯 C++17 / Eigen 稀疏 Cholesky（`SimplicialLDLT`）+ Levenberg-Marquardt 阻尼 + **Huber 鲁棒核** + 事务式收敛/残差提交门控；
   - **全局体素地图在线重建**：闭环优化后更新全部归档关键帧位姿与 `map → odom` 漂移补偿，重投影归档点云无缝合拢错层重影，并在 RViz 实时发布 `/mapping/loop_edges` 闭环连线。
 - **稠密稀疏体素建图与归档**
-  - 按 `0.05 m`（M2DGR）/`0.15 m`（KITTI）累积体素质心，每帧关键帧以 `binary_compressed` PCD + `pose.yaml` 原子落盘归档（预留后端闭环重建接口），支持 `/mapping/save_map` 与 `/mapping/load_map` 异步快照服务。
+  - 按 `0.05 m`（M2DGR）/`0.15 m`（KITTI）累积体素质心，每帧关键帧以 `binary_compressed` PCD + `pose.yaml` 原子落盘归档（供后端闭环重投影与离线快照复用），支持 `/mapping/save_map` 与 `/mapping/load_map` 异步快照服务。
 - **自动化 TUM 实时评测与消融实验**
   - `m2dgr_gt_eval.py` 实时发布 `/m2dgr/gt_path`、计算 Umeyama SE(3) 对齐后的 3D / XY ATE RMSE，并导出标准 TUM 轨迹兼容 `evo` 离线评测；支持一键开关 `use_imu`、`deskew`、`dynamic_filter`、`planar` 做消融对照。
 
@@ -94,10 +94,12 @@ ros2 bag play (--clock)
 │   ├── my_nav2_interfaces/   # MappingKeyframe 消息、MapFile 快照服务
 │   ├── my_nav2_frontend/     # GICP、点面 IESKF、IMU 去畸变、关键帧子图
 │   ├── my_nav2_mapping/      # 三维体素建图、回环优化、归档与只读全局定位、map → odom
-│   ├── my_nav2_costmap/      # StaticDynamicFilter 源头动静分离（沿用的 TemporalVoxelLayer 回放时不启动）
+│   ├── my_nav2_costmap/      # StaticDynamicFilter 源头动静分离节点
 │   └── my_m2dgr_bringup/     # M2DGR / KITTI 回放 launch、参数、RViz、转包与评测脚本
+├── config/
+│   └── launch.json           # 统一启动配置文件（支持 // 注释；修改后直接 ./run_m2dgr.sh 生效）
 ├── convert_bag.sh            # M2DGR ROS 1 .bag → ROS 2 bag（剥离相机，只保留雷达与 IMU）
-├── run_m2dgr.sh              # 一键编译、回放、建图、可视化与精度评测
+├── run_m2dgr.sh              # 一键编译、读 config/launch.json 回放、建图、可视化与精度评测
 ├── gt/                       # 仅自带合成测试真值；M2DGR / KITTI 官方真值不入库
 ├── bags/                     # 本地 ROS 2 bag，不入库
 ├── maps/                     # 关键帧与三维地图归档，不入库
@@ -113,9 +115,8 @@ ros2 bag play (--clock)
 
 ```bash
 sudo apt update && sudo apt install -y \
-  ros-humble-nav2-costmap-2d ros-humble-nav2-util \
   ros-humble-pcl-conversions ros-humble-tf2-eigen \
-  ros-humble-pluginlib ros-humble-rviz2 ros-humble-rosbag2 \
+  ros-humble-rviz2 ros-humble-rosbag2 \
   libpcl-dev libeigen3-dev libusb-1.0-0-dev
 ```
 
@@ -183,7 +184,7 @@ source install/setup.bash
 ./run_m2dgr.sh frontend:=ieskf
 ```
 
-如果希望直接用 `./run_m2dgr.sh` 启动紧耦合模式，在 [m2dgr_params.yaml](src/my_m2dgr_bringup/config/m2dgr_params.yaml) 中将 `frontend` 改为 `"ieskf"`，然后执行一次 `colcon build --packages-select my_m2dgr_bringup` 更新安装目录。使用 `frontend:=gicp` 可单次切回基线。
+如果希望直接用 `./run_m2dgr.sh` 默认启动紧耦合模式，直接把根目录 [config/launch.json](config/launch.json) 中的 `"frontend"` 改为 `"ieskf"` 即可生效，无需重新编译。命令行传 `frontend:=gicp` 可单次切回基线。
 
 回放 `gate_01_ros2` 且选择 IESKF 时，启动文件会在公共参数后加载 [gate_01_ieskf.yaml](src/my_m2dgr_bringup/config/gate_01_ieskf.yaml)。后续针对该序列的调参可直接修改这份预设。显式传入 `params_file` 可指定完整实验配置，例如复现实验前的 IESKF 基线：
 
@@ -211,9 +212,11 @@ python3 src/my_m2dgr_bringup/scripts/download_kitti_07_bag.py --bag-out bags/kit
 ./run_m2dgr.sh bags/kitti_07_ros2
 ```
 
-### 常用启动参数
+### 常用启动参数（`config/launch.json` 与命令行覆盖）
 
-`run_m2dgr.sh` 前两个位置参数依次为 bag 路径和真值路径，后续支持 `key:=value`：
+所有启动开关集中放在根目录的 [config/launch.json](config/launch.json)（支持 `//` 注释，改完直接运行 `./run_m2dgr.sh` 生效，无需重新编译；底层节点算法参数仍保持 ROS 2 原生 YAML 放在 `src/my_m2dgr_bringup/config/`）。
+
+也可以用 `--dry-run` 预览实际启动命令、用 `--config path/to/custom.json` 指定其他预设，或在命令行传位置参数与 `key:=value` 单次临时覆盖 `config/launch.json`：
 
 | 参数 | 默认 | 说明 |
 |---|---:|---|
@@ -239,7 +242,7 @@ python3 src/my_m2dgr_bringup/scripts/download_kitti_07_bag.py --bag-out bags/kit
 
 ## 在已有三维地图里定位
 
-运行 `./run_m2dgr.sh` 时直接读取源码目录里的 [M2DGR 参数](src/my_m2dgr_bringup/config/m2dgr_params.yaml) 或 [KITTI 参数](src/my_m2dgr_bringup/config/kitti_params.yaml)。在项目根目录启动，修改 `cloud_mapper.ros__parameters.load_path` 即可切换模式。默认留空继续建图。定位模式只读取历史地图，不写新关键帧，不执行在线回环优化。指定 `load_path:=...` 可以临时覆盖配置。
+运行 `./run_m2dgr.sh` 时默认读取根目录 [config/launch.json](config/launch.json)（底层节点参数读取源码目录里的 [M2DGR 参数](src/my_m2dgr_bringup/config/m2dgr_params.yaml) 或 [KITTI 参数](src/my_m2dgr_bringup/config/kitti_params.yaml)）。在 `config/launch.json` 中填写 `"load_path"` 即可切换为只读全局定位，留空继续建图；命令行传 `load_path:=...` 可临时覆盖配置。定位模式只读取历史地图，不写新关键帧，不执行在线回环优化。
 
 ```bash
 # 先运行一次建图，记下终端打印的实际归档路径。相同名称已存在时会自动加时间戳。
@@ -447,18 +450,18 @@ GICP 输出 1,270 帧，有 1 帧未收敛。IESKF 静止初始化等待了 11 �
 
 ```bash
 source /opt/ros/humble/setup.bash && source install/setup.bash
-colcon test --packages-select my_nav2_frontend my_nav2_mapping my_nav2_costmap --event-handlers console_direct+
+colcon test --event-handlers console_direct+
 colcon test-result --verbose
 ```
 
-前端测试覆盖 GICP 帧间与子图配准、陀螺仪积分、IESKF 静止初始化、时间插值与断流、杆臂去畸变、点面雅可比数值验证、交叉协方差、重复线性化和拒帧回滚。其他功能包包含回环检测、位姿图优化、体素建图和动态点过滤测试。
+全工作区共 65 项回归测试：前端覆盖 GICP 帧间与子图配准、陀螺仪积分、IESKF 静止/运动初始化、时间插值与断流恢复、杆臂去畸变、点面雅可比数值验证、交叉协方差、重复线性化和拒帧回滚；其他功能包覆盖回环检测、位姿图优化、体素清障、归档与全局定位、动态点过滤以及 `config/launch.json` 解析与评测脚本。
 
 ---
 
 ## 已知限制
 
 - 当前为 **rosbag 离线回放**，不含实车闭环控制；
-- IESKF 目前面向静止起步的 M2DGR 回放。KITTI 07 起步时已在运动，保留 GICP 预设。超过 50 ms 的 IMU 缺口会跳过缺口内的扫描，最多跨越 200 ms 并放大预测不确定度。更长的缺口会停止输出，需要从静止段重新回放。
+- IESKF 默认面向静止起步的 M2DGR 回放（虽然代码支持 `lio_initialization_mode: "moving"`，但 KITTI 07 起步已在运动，仍保留 GICP 预设）。IMU 缺口在 50–200 ms 内会跳过缺口扫描并放大预测不确定度；超过 200 ms 时暂停惯性积分，待恢复至少 50 ms 连续样本后通过局部平面匹配与运动门控自动尝试恢复（断流期间位移过大或缺少可匹配平面时恢复可能失败）。
 - `lio_*` 噪声参数为经验初值。局部平面和历史关键帧按固定地图处理，输出协方差只描述此条件下的滤波不确定度，未计入全局地图漂移。
 - 回环检测默认在 2D XY 漂移有界半径内结合 Scan Context 与 GICP 精验，可免疫垂向 Z 漂移和反向重访；若面对极端长距离（数公里级）百米水平漂移，仍需结合全局视觉/语义描述子或 GNSS 先验；
 - 在线去重影覆盖常见移动行人/车辆，长期停放后移走的物体仍需离线清理。

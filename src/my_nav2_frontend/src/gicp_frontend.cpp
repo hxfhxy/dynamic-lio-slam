@@ -167,8 +167,8 @@ public:
     declare_parameter("publish_navigation_odom", true);
     declare_parameter("odom_frame", "odom");
     declare_parameter("base_frame", "base_footprint");
-    declare_parameter("self_filter_min", std::vector<double>{-0.30, -0.21, -0.05});
-    declare_parameter("self_filter_max", std::vector<double>{0.22, 0.21, 0.25});
+    declare_parameter("self_filter_min", std::vector<double>{-0.30, -0.21, -0.05});// 车体底盘的点云滤除范围，单位 m
+    declare_parameter("self_filter_max", std::vector<double>{0.22, 0.21, 0.25});// 车体底盘的点云滤除范围，单位 m
     declare_parameter("min_registration_height", 0.05);
     declare_parameter("alignment_mode", "scan_to_scan");
     declare_parameter("keyframe_translation", 0.4);

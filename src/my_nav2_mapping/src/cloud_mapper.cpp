@@ -122,14 +122,14 @@ public:
       session_ = std::make_unique<MappingSession>(
         frame_, leaf, max_points_, archive, remove_dynamic_,
         static_cast<uint64_t>(min_voxel_points), enable_loop_closure, loop_cfg, pgo_opts, true);
-      queue_ = std::make_unique<KeyframeQueue>(
+      queue_ = std::make_shared<KeyframeQueue>(
         [this](const Observation::SharedPtr & msg) {onKeyframe(msg);});
       input_group_ = create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
       rclcpp::SubscriptionOptions options;
       options.callback_group = input_group_;
       input_ = create_subscription<my_nav2_interfaces::msg::MappingKeyframe>(
         "/frontend/mapping_keyframe", rclcpp::QoS(200).transient_local(),
-        [this](Observation::SharedPtr msg) {queue_->push(std::move(msg));}, options);
+        [queue = queue_](Observation::SharedPtr msg) {queue->push(std::move(msg));}, options);
       if (global_pose_) {global_pose_->set(session_->mapFromOdom());}
       status("mapping");
       RCLCPP_INFO(get_logger(), "3D mapping in %s (loop_closure=%s); keyframes archived at %s",
@@ -180,6 +180,13 @@ public:
       }, rmw_qos_profile_services_default, io_group_);
     timer_ = create_wall_timer(std::chrono::duration<double>(1.0 / rate),
       std::bind(&CloudMapper::publishMap, this));
+  }
+
+  ~CloudMapper() override
+  {
+    input_.reset();
+    supplemental_.reset();
+    if (queue_) {queue_->close();}
   }
 
   void finish()
@@ -243,7 +250,12 @@ private:
       // but never identify that historical frame with the live odometry origin.
       next.frame = frame_;
     }
-    if (queue_) {queue_->close();}
+    input_.reset();
+    supplemental_.reset();
+    if (queue_) {
+      queue_->close();
+      queue_.reset();
+    }
     std::lock_guard projection_lock(projection_mutex_);
     std::lock_guard<std::mutex> lock(state_mutex_);
     if (global_pose_) {global_pose_->set(std::nullopt);}
@@ -262,8 +274,6 @@ private:
         std::bind(&CloudMapper::onKeyframe, this, std::placeholders::_1));
       supplemental_ = create_subscription<Observation>("/frontend/localization_scan", 1,
         std::bind(&CloudMapper::onKeyframe, this, std::placeholders::_1));
-    } else {
-      input_.reset();
     }
     visualization_msgs::msg::MarkerArray clear;
     clear.markers.emplace_back().action = visualization_msgs::msg::Marker::DELETEALL;
@@ -490,7 +500,9 @@ private:
     MapData result;
     {
       std::lock_guard lock(state_mutex_);
-      if (loaded_ || (data_.cloud && data_.keyframes.size() == session_->keyframes().size())) {
+      if (loaded_ || (data_.cloud && data_.keyframes.size() == session_->keyframes().size() &&
+        data_.revision == session_->loopClosures().size()))
+      {
         return data_;
       }
       result = session_->history();
@@ -557,7 +569,7 @@ private:
   int64_t timeout_ns_;
   rclcpp::TimerBase::SharedPtr timer_, watchdog_;
   // Destroy first, so a worker cannot outlive the state it accesses.
-  std::unique_ptr<KeyframeQueue> queue_;
+  std::shared_ptr<KeyframeQueue> queue_;
 };
 }  // namespace my_nav2_mapping
 

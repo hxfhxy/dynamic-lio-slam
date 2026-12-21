@@ -1,0 +1,115 @@
+#!/usr/bin/env python3
+"""Unit tests for config/launch.json parsing, validation, and CLI override precedence."""
+
+import os
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+
+SCRIPT_DIR = Path(__file__).resolve().parents[1] / 'scripts'
+sys.path.insert(0, str(SCRIPT_DIR))
+
+from resolve_launch_config import (  # noqa: E402
+    load_launch_json,
+    resolve_launch_plan,
+    strip_json_comments,
+)
+
+
+class LaunchConfigTest(unittest.TestCase):
+    def test_repo_default_launch_json_is_valid(self):
+        repo_root = Path(__file__).resolve().parents[3]
+        cfg_path = repo_root / 'config' / 'launch.json'
+        self.assertTrue(cfg_path.is_file(), f'Missing {cfg_path}')
+        settings = load_launch_json(cfg_path)
+        self.assertEqual(settings['dataset'], '')
+        self.assertTrue(settings['use_imu'])
+        self.assertTrue(settings['loop_closure'])
+        self.assertEqual(settings['rate'], 1.0)
+
+    def test_strip_comments_preserves_urls_in_strings(self):
+        raw = '// header comment\n{\n  "bag": "http://example.com/a/*b*/", /* block */ "rate": 1.5\n}\n'
+        cleaned = strip_json_comments(raw)
+        self.assertIn('http://example.com/a/*b*/', cleaned)
+        self.assertNotIn('header comment', cleaned)
+        self.assertNotIn('block', cleaned)
+
+    def test_json_paths_and_cli_overrides(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'config').mkdir()
+            (root / 'bags' / 'gate_01_ros2').mkdir(parents=True)
+            (root / 'bags' / 'gate_01_ros2' / 'metadata.yaml').write_text('x', encoding='utf-8')
+            (root / 'bags' / 'door_02_ros2').mkdir(parents=True)
+            (root / 'bags' / 'door_02_ros2' / 'metadata.yaml').write_text('x', encoding='utf-8')
+            (root / 'bags' / 'kitti_07_ros2').mkdir(parents=True)
+            (root / 'bags' / 'kitti_07_ros2' / 'metadata.yaml').write_text('x', encoding='utf-8')
+            (root / 'gt').mkdir()
+            (root / 'gt' / 'gate_01.txt').write_text('0 0 0 0 0 0 0 1\n', encoding='utf-8')
+            (root / 'gt' / 'door_02.txt').write_text('0 0 0 0 0 0 0 1\n', encoding='utf-8')
+
+            cfg = root / 'config' / 'launch.json'
+            cfg.write_text(
+                '// test config\n'
+                '{\n'
+                '  "bag": "bags/gate_01_ros2",\n'
+                '  "gt_file": "gt/gate_01.txt",\n'
+                '  "frontend": "ieskf",\n'
+                '  "rviz": false,\n'
+                '  "rate": 1.5\n'
+                '}\n',
+                encoding='utf-8',
+            )
+
+            # 1. Default from JSON
+            plan = resolve_launch_plan(root, cfg, [], cwd=root)
+            self.assertEqual(plan['bag'], str((root / 'bags' / 'gate_01_ros2').resolve()))
+            self.assertEqual(plan['gt_file'], str((root / 'gt' / 'gate_01.txt').resolve()))
+            self.assertEqual(plan['dataset'], 'm2dgr')
+            self.assertEqual(plan['frontend'], 'ieskf')
+            self.assertIn('rviz:=false', plan['launch_args'])
+            self.assertIn('rate:=1.5', plan['launch_args'])
+
+            # 2. Positional bag override should NOT leak gate_01.txt GT from JSON; auto-matches door_02.txt
+            plan2 = resolve_launch_plan(
+                root, cfg, ['bags/door_02_ros2', 'frontend:=gicp', 'rviz:=true'], cwd=root)
+            self.assertEqual(plan2['bag'], str((root / 'bags' / 'door_02_ros2').resolve()))
+            self.assertEqual(plan2['gt_file'], str((root / 'gt' / 'door_02.txt').resolve()))
+            self.assertEqual(plan2['frontend'], 'gicp')
+            self.assertIn('rviz:=true', plan2['launch_args'])
+
+            # 3. Positional KITTI bag auto-switches dataset to kitti even if JSON had m2dgr
+            plan3 = resolve_launch_plan(root, cfg, ['bags/kitti_07_ros2', 'deskew:=false'], cwd=root)
+            self.assertEqual(plan3['dataset'], 'kitti')
+            self.assertEqual(plan3['gt_file'], '')
+            self.assertIn('deskew:=false', plan3['launch_args'])
+
+            # 4. Explicit empty gt_file:= disables auto GT matching
+            plan4 = resolve_launch_plan(root, cfg, ['bags/door_02_ros2', 'gt_file:='], cwd=root)
+            self.assertEqual(plan4['gt_file'], '')
+            self.assertFalse(any(a.startswith('gt_file:=') for a in plan4['launch_args']))
+
+    def test_invalid_keys_and_types_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / 'bad.json'
+            cfg.write_text('{"unknown_key": 1}', encoding='utf-8')
+            with self.assertRaises(ValueError):
+                load_launch_json(cfg)
+
+            cfg.write_text('{"rate": -1.0}', encoding='utf-8')
+            with self.assertRaises(ValueError):
+                load_launch_json(cfg)
+
+            cfg.write_text('{"frontend": "fast_lio"}', encoding='utf-8')
+            with self.assertRaises(ValueError):
+                load_launch_json(cfg)
+
+            cfg.write_text('{"use_imu": "yes"}', encoding='utf-8')
+            with self.assertRaises(ValueError):
+                load_launch_json(cfg)
+
+
+if __name__ == '__main__':
+    os.environ.pop('LAUNCH_CONFIG', None)
+    unittest.main()

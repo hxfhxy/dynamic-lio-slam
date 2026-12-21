@@ -3,17 +3,13 @@
 <package format="3">
   <name>my_nav2_costmap</name>
   <version>0.1.0</version>
-  <description>Visibility-aware spatio-temporal 3D voxel layer plugin for Nav2 costmap_2d.</description>
+  <description>Source-level 3D static/dynamic point cloud separation node (StaticDynamicFilter).</description>
   <maintainer email="hzy@example.com">hzy</maintainer>
   <license>MIT</license>
 
   <buildtool_depend>ament_cmake</buildtool_depend>
 
   <depend>rclcpp</depend>
-  <depend>rclcpp_lifecycle</depend>
-  <depend>nav2_costmap_2d</depend>
-  <depend>nav2_util</depend>
-  <depend>pluginlib</depend>
   <depend>sensor_msgs</depend>
   <depend>geometry_msgs</depend>
   <depend>visualization_msgs</depend>
@@ -25,6 +21,5 @@
 
   <export>
     <build_type>ament_cmake</build_type>
-    <nav2_costmap_2d plugin="${prefix}/costmap_plugins.xml"/>
   </export>
 </package>

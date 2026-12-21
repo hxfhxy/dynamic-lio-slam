@@ -1,0 +1,83 @@
+// M2DGR / KITTI 实车 3D SLAM 启动配置文件：
+// 修改保存后直接运行仓库根目录的 ./run_m2dgr.sh 即可生效，无需重新编译。
+// 支持 // 与 /* */ 注释（加载器会自动过滤）。
+// 路径字段支持绝对路径、~ 与环境变量（如 $HOME）；相对路径以仓库根目录为基准。
+// 命令行传入的位置参数或 key:=value 会临时覆盖本文件中的同名配置。
+{
+  // ==================== 1. 数据集、数据包与真值 ====================
+  // 数据集预设：""（自动识别：bag 目录名以 kitti 开头用 "kitti"，否则用 "m2dgr"）、
+  // "m2dgr" 或 "kitti"
+  "dataset": "",
+
+  // ROS 2 bag 目录路径（含 metadata.yaml）；留空 "" 时自动按顺序查找：
+  // bags/gate_01_ros2 -> bags/door_02_ros2 -> 自动生成 bags/m2dgr_smoke_test
+  // 示例："bags/gate_01_ros2"、"bags/door_02_ros2"、"bags/kitti_07_ros2"
+  "bag": "",
+
+  // TUM 真值文件路径；留空 "" 时若 gt/<bag名>.txt 存在则自动匹配
+  // 示例："gt/gate_01.txt"、"gt/door_02.txt"
+  "gt_file": "",
+
+  // ==================== 2. 前端与 SLAM 核心开关 ====================
+  // 里程计前端：""（使用参数 YAML 默认值）、"gicp"（IMU 旋转预测 + Scan-to-Submap GICP）
+  // 或 "ieskf"（15 维紧耦合迭代误差状态卡尔曼滤波）
+  "frontend": "",
+
+  // 是否启用 IMU（gicp 模式下用于旋转预测与去畸变；ieskf 模式必须为 true）
+  "use_imu": true,
+
+  // 是否启用逐点运动去畸变：true / false，或 ""（自动：m2dgr 为 true，kitti 为 false）
+  "deskew": "",
+
+  // 是否启用 SE(2) 平面运动约束（室外带坡度填 false；室内纯平地 hall/room 可填 true）
+  "planar": false,
+
+  // 是否启用前端源头动静分离节点（StaticDynamicFilter）
+  "dynamic_filter": true,
+
+  // 是否启用后端 3D 回环检测 + 6-DoF 位姿图优化 + 全局体素地图重建
+  "loop_closure": true,
+
+  // ==================== 3. 建图归档与只读全局定位 ====================
+  // 只读全局定位参考地图路径（历史归档目录、快照目录或纯 .pcd 文件）；
+  // 留空 "" 为正常建图模式，填写后自动切换为只读重定位与追踪（不写新关键帧、不跑在线回环）
+  // 示例："maps/gate_01_ros2"
+  "load_path": "",
+
+  // 自定义建图归档输出目录；留空 "" 自动生成 maps/<session>（已存在时自动追加时间戳）
+  "archive_dir": "",
+
+  // 自定义估计轨迹输出文件（TUM 格式）；留空 "" 自动生成 results/<session>_traj_est.txt
+  "output_traj": "",
+
+  // 自定义底层节点参数 YAML；留空 "" 自动选用 src/my_m2dgr_bringup/config/ 下的对应预设
+  // （注意：显式指定后会绕过 gate_01 的 gate_01_ieskf.yaml 自动叠加预设）
+  "params_file": "",
+
+  // ==================== 4. 回放控制与可视化 ====================
+  // bag 回放倍速（> 0，例如 1.0 表示原速，0.5 表示半速）
+  "rate": 1.0,
+
+  // 跳过 bag 开头的秒数（>= 0，用于截取中途重定位测试片段）
+  "start_offset": 0.0,
+
+  // 是否启动 RViz2 三维可视化窗口（无图形界面或批量跑实验时设为 false）
+  "rviz": true,
+
+  // ==================== 5. 精度评测与传感器话题/坐标系 ====================
+  // M2DGR RTK/INS 真值参考点："xsens_imu" 或 "gnss_antenna"
+  "rtk_reference": "xsens_imu",
+
+  // 真值时间偏移诊断参数（秒，默认 0.0）
+  "gt_diagnostic_offset_sec": 0.0,
+
+  // 输入 3D 激光点云话题
+  "points_topic": "/velodyne_points",
+
+  // 输入 IMU 话题；留空 "" 自动按数据集选择（m2dgr: "/handsfree/imu"，kitti: "/kitti/imu"）
+  "imu_topic": "",
+
+  // 雷达与 IMU 坐标系名称
+  "lidar_frame": "velodyne",
+  "imu_frame": "imu_link"
+}

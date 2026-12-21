@@ -110,6 +110,8 @@ private:
   bool recovering_{false};
   Vec3 gravity_{Vec3::Zero()};
   Pose imu_lidar_{Pose::Identity()};
+  Pose inv_ref_lidar_{Pose::Identity()};
+  bool deskew_ready_{false};
   PlaneSystem last_planes_;
   Vec3 rate_{Vec3::Zero()};
   double sample_dt_{0.01};

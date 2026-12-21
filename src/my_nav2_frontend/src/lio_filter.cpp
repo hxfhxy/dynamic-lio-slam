@@ -215,6 +215,7 @@ bool LioFilter::recoveryPrior(int64_t ns)
 bool LioFilter::predict(int64_t ns, const Pose & imu_lidar)
 {
   history_.clear();
+  deskew_ready_ = false;
   recovering_ = false;
   if (!covered(ns) || !imu_lidar.matrix().allFinite()) {return false;}
   imu_lidar_ = imu_lidar;
@@ -247,6 +248,7 @@ bool LioFilter::predict(int64_t ns, const Pose & imu_lidar)
 bool LioFilter::prepareDeskew(int64_t begin_ns, int64_t end_ns)
 {
   history_.clear();
+  deskew_ready_ = false;
   const int64_t reference_ns = trial_.ns;
   constexpr int64_t max_gap_ns = 50000000;
   if (begin_ns > reference_ns || end_ns < reference_ns || samples_.empty() ||
@@ -297,13 +299,15 @@ bool LioFilter::prepareDeskew(int64_t begin_ns, int64_t end_ns)
     integrateNominal(state, scan_samples[i-1], scan_samples[i], gravity_);
     history_[i] = {state.ns, state.pose};
   }
+  inv_ref_lidar_ = (history_[reference_index].pose * imu_lidar_).inverse();
+  deskew_ready_ = true;
   return true;
 }
 
 std::optional<Pose> LioFilter::relativeLidarPose(int64_t ns) const
 {
   // Do not silently substitute the first pose or identity for unobserved time.
-  if (history_.empty() || ns < history_.front().ns || ns > history_.back().ns) {
+  if (!deskew_ready_ || history_.empty() || ns < history_.front().ns || ns > history_.back().ns) {
     return std::nullopt;
   }
   auto it = std::lower_bound(history_.begin(), history_.end(), ns,
@@ -317,11 +321,9 @@ std::optional<Pose> LioFilter::relativeLidarPose(int64_t ns) const
     pose.linear() = Eigen::Quaterniond(a.pose.linear()).slerp(
       s, Eigen::Quaterniond(it->pose.linear())).toRotationMatrix();
   }
-  // The trajectory has its own reference knot; the trial can subsequently
+  // The trajectory caches its own inverse reference pose; the trial can subsequently
   // be corrected by the measurement update without changing this transform.
-  auto reference = std::lower_bound(history_.begin(), history_.end(), trial_.ns,
-    [](const Knot & k, int64_t t) {return k.ns < t;});
-  return (reference->pose * imu_lidar_).inverse() * pose * imu_lidar_;
+  return inv_ref_lidar_ * pose * imu_lidar_;
 }
 
 void LioFilter::commit()
@@ -411,8 +413,9 @@ BodyEstimate LioFilter::bodyEstimate(const Pose & world_to_odom, const Pose & im
   H.block<3,3>(0,9) = B * skew(lever);
   H.block<3,3>(3,9) = -B;
   out.twist_cov = H * accepted_.covariance * H.transpose();
+  const double dt = std::max(sample_dt_, 1e-3);
   out.twist_cov += H.middleCols<3>(9) * H.middleCols<3>(9).transpose() *
-    (square(config_.gyro_noise) / sample_dt_);
+    (square(config_.gyro_noise) / dt);
   return out;
 }
 

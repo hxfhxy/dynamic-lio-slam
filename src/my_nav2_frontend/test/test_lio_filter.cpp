@@ -334,5 +334,54 @@ TEST(LioFilter, SubmapCorrectionAndRollbackWithoutPoseObservation)
   EXPECT_TRUE(body.pose_cov.allFinite());
   EXPECT_TRUE(body.twist_cov.allFinite());
 }
+
+TEST(LioFilter, NearZeroImuGapClampsTwistCovarianceAndCachedDeskewStaysInvariant)
+{
+  auto c = config();
+  LioFilter f(c);
+  Pose extrinsic = Pose::Identity();
+  extrinsic.translation() = Vec3(0.25, -0.05, 0.15);
+  extrinsic.linear() = Eigen::AngleAxisd(0.2, Vec3::UnitZ()).toRotationMatrix();
+  start(f, extrinsic);
+
+  // Add normal 10 ms IMU samples followed by a 100 ns micro-gap before the scan stamp.
+  for (int i = 21; i <= 30; ++i) {
+    ASSERT_TRUE(f.addImu({10 * i * ms, bias + Vec3(0, 0, 0.2), stationary}));
+  }
+  ASSERT_TRUE(f.addImu({300 * ms + 100, bias + Vec3(0, 0, 0.2), stationary}));
+  ASSERT_TRUE(f.addImu({310 * ms, bias + Vec3(0, 0, 0.2), stationary}));
+
+  ASSERT_TRUE(f.predict(300 * ms + 100, extrinsic));
+  // Before prepareDeskew(), relativeLidarPose() must return nullopt.
+  EXPECT_FALSE(f.relativeLidarPose(250 * ms));
+  ASSERT_TRUE(f.prepareDeskew(220 * ms, 305 * ms));
+  const auto before_update_250 = f.relativeLidarPose(250 * ms);
+  const auto before_update_ref = f.relativeLidarPose(300 * ms + 100);
+  ASSERT_TRUE(before_update_250);
+  ASSERT_TRUE(before_update_ref);
+  EXPECT_TRUE(before_update_ref->matrix().isApprox(Pose::Identity().matrix(), 1e-12));
+
+  // Even after update() mutates trial_.pose without re-running prepareDeskew(),
+  // the cached reference transform must remain consistent with the prepared trajectory.
+  ASSERT_TRUE(f.update([](const Pose & pose) {
+    PlaneSystem sys;
+    for (int i = 0; i < 100; ++i) {
+      sys.add(Vec3::Zero(), pose, Vec3::UnitX(), Vec3(0.05, 0, 0), 1000.0);
+    }
+    return sys;
+  }));
+  const auto after_update_250 = f.relativeLidarPose(250 * ms);
+  ASSERT_TRUE(after_update_250);
+  EXPECT_TRUE(after_update_250->matrix().isApprox(before_update_250->matrix(), 1e-14));
+
+  f.commit();
+  const auto body = f.bodyEstimate(Pose::Identity(), Pose::Identity());
+  ASSERT_TRUE(body.twist_cov.allFinite());
+  // With the 1 ms dt floor, the gyro noise contribution is bounded by gyro_noise^2 / 1e-3
+  // instead of exploding by 1e7x from the 100 ns IMU spacing.
+  const double max_gyro_var = body.twist_cov.bottomRightCorner<3, 3>().diagonal().maxCoeff();
+  const double max_expected_gyro_var = (c.gyro_noise * c.gyro_noise) / 1e-3 + 1e-2;
+  EXPECT_LT(max_gyro_var, max_expected_gyro_var);
+}
 }  // namespace
 }  // namespace my_nav2_frontend

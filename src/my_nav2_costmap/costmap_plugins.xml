@@ -1,9 +1,0 @@
-<class_libraries>
-  <library path="my_nav2_costmap">
-    <class name="my_nav2_costmap/TemporalVoxelLayer"
-           type="my_nav2_costmap::TemporalVoxelLayer"
-           base_class_type="nav2_costmap_2d::Layer">
-      <description>3D visibility-aware spatio-temporal voxel layer that preserves overhanging static structures while clearing moving obstacle trails even under open-sky LiDAR beams.</description>
-    </class>
-  </library>
-</class_libraries>

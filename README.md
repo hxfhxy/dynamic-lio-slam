@@ -12,240 +12,203 @@
   <img src="https://img.shields.io/badge/License-MIT-green.svg" alt="MIT License" />
 </p>
 
-本项目将差速机器人仿真工程 [personal_nav2_robot](https://github.com/hxfhxy/personal_nav2_robot) 中的感知、里程计、动态过滤与三维建图模块移植并深度优化到实车数据集上，进一步补齐了**手写 6-DoF SE(3) 位姿图优化、Scan Context + GICP 几何验证回环检测与全局地图在线重建**，形成完整的 **3D LiDAR-IMU SLAM** 系统。已在 **SJTU-ViSYS M2DGR**（Velodyne VLP-32C + 150 Hz Handsfree IMU）与 **KITTI Odometry `07`**（Velodyne HDL-64E + 100 Hz OXTS IMU）实车序列上完成定量验证。
+本项目用 ROS 2 回放 M2DGR 和 KITTI 的实车数据，从激光雷达与 IMU 估计运动轨迹，生成三维点云地图，并支持在历史地图中重新定位。默认前端为 **GICP 帧到局部子图配准**，也可切换到 **紧耦合点面 IESKF**。后端通过 Scan Context 检测回环，用 GICP 验证约束，再优化位姿图、重建地图。
 
-> **声明**：本仓库为实车 **ROS 2 bag 离线回放工程**，不包含任何第三方原始 bag 或官方真值（`bags/`、`maps/`、`gt/*.txt` 已在 `.gitignore` 中忽略）。内置合成验证包支持克隆后免数据集一键跑通。
-
----
+[快速开始](#快速开始) · [启动配置](#启动配置) · [输出与地图快照](#输出与地图快照) · [历史地图定位](#历史地图定位) · [系统架构](#系统架构) · [实车验证结果](#实车验证结果) · [测试](#测试)
 
 ## 效果预览
 
 <p align="center">
-  <img src="results/door_02_cloud.png" width="92%" alt="M2DGR door_02 3D Point Cloud Map" />
+  <img src="results/door_02_cloud.png" width="92%" alt="M2DGR door_02 的室外坡道和建筑入口三维点云地图" />
 </p>
+
+上图来自 2026-12-15 的 `door_02` **GICP 历史基线**。本次建图使用 145 个关键帧和 5 cm 体素，输出约 124.4 万个地图点。按 Leica 棱镜位置评测，三维绝对轨迹误差（ATE）的均方根为 **6.73 cm**，P95 为 10.4 cm。[实验指标](results/door_02_metrics.json) · [逐帧误差](results/door_02_position_errors.csv)
+
+<details>
+<summary>查看这次 GICP 回放的轨迹和误差图</summary>
 
 <p align="center">
-  <img src="results/door_02_trajectory.png" width="92%" alt="M2DGR door_02 Trajectory and Error" />
+  <img src="results/door_02_trajectory.png" width="92%" alt="door_02 历史 GICP 基线的估计轨迹、真值与逐帧位置误差" />
 </p>
 
-> 上图为当前主分支在 M2DGR `door_02` 上的实测效果（`0.05 m` 稠密体素 / 145 关键帧 / 124.4 万体素 / 仅 1 帧未收敛，Leica ENU 棱镜 SE(3) 对齐后 3D ATE RMSE **6.73 cm**，95% 分位 **10.4 cm**）。
-
----
-
-## 核心特性
-
-- **6-DoF / SE(2) 可切换 GICP 局部子地图前端**
-  - 基于多线程 `small_gicp` 局部平面协方差配准，维护有界关键帧局部子图并复用 KD 树与协方差；
-  - 保留地面点参与 6-DoF 配准维持垂向满秩，配合随 `dt` 自适应的平移、旋转及 **垂向 Z 跳变门控**，消除进楼/过门处的错层重影；室内纯平地可传 `planar:=true` 切 SE(2)。
-- **两种前端共用局部子地图、动态点过滤、里程计和建图接口**
-  - 默认 `gicp` 使用陀螺仪做旋转预测和逐点旋转去畸变，位姿由 GICP 配准求出。
-  - 可选 `ieskf` 使用陀螺仪与加速度计传播状态，直接用点到局部平面的残差进行迭代误差状态更新。前端跳过 GICP 位姿求解，后端仍可用 GICP 验证回环。
-- **三道防线在线动态去重影（纯几何、无需深度学习检测）**
-  1. **源头拦截**：`StaticDynamicFilter`（参考 [Dynablox](https://github.com/ethz-asl/dynablox) 3×3×3 腐蚀自由空间一致性 + 2D 网格聚类 + 多帧质心速度跟踪与折返记忆）实时输出 `/dynamic_clusters` 圆柱包络，前端在写入局部子图和建图关键帧前直接剥离动态点；
-  2. **事后擦除**：`MappingSession` 使用 [Dynamic Voxel Mapping](src/my_nav2_mapping/dynamic_voxel_mapping/) 模块（核心算法已独立发布于 [hxfhxy/dynamic-voxel-mapping](https://github.com/hxfhxy/dynamic-voxel-mapping)）构建 360×24 球面深度图，只有实际有限回波反复穿透历史体素才累计清障证据，未测量到的方向保留历史观测。闭环重建和归档加载复用同一实现。
-  3. **飞点抑制**：`min_voxel_points: 2` 过滤仅被单次命中的孤立噪点，同时保证首帧不空白。
-- **手写 6-DoF 闭环后端与全局地图重建（零外部图优化依赖）**
-  - **回环检测**：2D XY 漂移有界半径召回（免疫垂向 Z 漂移）+ 手写 **Scan Context**（20×60 极坐标描述子，支持反向重访与 0~360° 偏航角初值）+ 候选帧 ±5 局部子图 `small_gicp` 精配准 + 欧氏内点率 / RMSE / 倾角三重门控；
-  - **6-DoF SE(3) 位姿图优化（PGO）**：纯 C++17 / Eigen 稀疏 Cholesky（`SimplicialLDLT`）+ Levenberg-Marquardt 阻尼 + **Huber 鲁棒核** + 事务式收敛/残差提交门控；
-  - **全局体素地图在线重建**：闭环优化后更新全部归档关键帧位姿与 `map → odom` 漂移补偿，重投影归档点云无缝合拢错层重影，并在 RViz 实时发布 `/mapping/loop_edges` 闭环连线。
-- **稠密稀疏体素建图与归档**
-  - 按 `0.05 m`（M2DGR）/`0.15 m`（KITTI）累积体素质心，每帧关键帧以 `binary_compressed` PCD + `pose.yaml` 原子落盘归档（供后端闭环重投影与离线快照复用），支持 `/mapping/save_map` 与 `/mapping/load_map` 异步快照服务。
-- **自动化 TUM 实时评测与消融实验**
-  - `m2dgr_gt_eval.py` 实时发布 `/m2dgr/gt_path`、计算 Umeyama SE(3) 对齐后的 3D / XY ATE RMSE，并导出标准 TUM 轨迹兼容 `evo` 离线评测；支持一键开关 `use_imu`、`deskew`、`dynamic_filter`、`planar` 做消融对照。
-
----
-
-## 系统架构与数据流
-
-```text
-ros2 bag play (--clock)
-  ├── /velodyne_points (32/64 线点云) ───────────────┬───────────────────────────────┐
-  └── /handsfree/imu 或 /kitti/imu (150/100 Hz)      │                               │
-                                                     ▼                               ▼
-  static TF: base_footprint ──► imu_link ──► velodyne                     ┌───────────────────────┐
-                                                     │                    │ dynamic_point_filter  │
-                                                     ▼                    │  (StaticDynamicFilter)│
-                                         ┌─────────────────────────┐      │  查 TF: odom→velodyne │
-                                         │     gicp_frontend       │◄─────┤  /dynamic_clusters    │
-                                         │    GICP 或点面 IESKF    │      │  /dynamic_points      │
-                                         └───────┬─────────┬───────┘      │  /dynamic_markers     │
-                                                 │         │              │  /static_points       │
-                    TF: odom → base_footprint ───┘         │              └───────────────────────┘
-                    /odom, /lidar_odom                     │
-                    /frontend/local_submap                 │ /frontend/mapping_keyframe
-                    /frontend/keyframes                    │ (id + stamp + 6-DoF T_odom_lidar + 静态稠密点云)
-                                │                          ▼
-                                ▼             ┌─────────────────────────┐
-                    ┌───────────────────┐     │      cloud_mapper       │
-                    │   m2dgr_gt_eval   │     │    (MappingSession)     │
-                    │  SE(3) ATE & TUM  │     │  /mapping/map           │
-                    │  /m2dgr/gt_path   │     │  /mapping/trajectory    │
-                    └───────────────────┘     │  /mapping/save_map 服务  │
-                                              └─────────────────────────┘
-```
-
----
-
-## 仓库结构
-
-```text
-.
-├── src/
-│   ├── my_nav2_interfaces/   # MappingKeyframe 消息、MapFile 快照服务
-│   ├── my_nav2_frontend/     # GICP、点面 IESKF、IMU 去畸变、关键帧子图
-│   ├── my_nav2_mapping/      # 三维体素建图、回环优化、归档与只读全局定位、map → odom
-│   ├── my_nav2_costmap/      # StaticDynamicFilter 源头动静分离节点
-│   └── my_m2dgr_bringup/     # M2DGR / KITTI 回放 launch、参数、RViz、转包与评测脚本
-├── config/
-│   └── launch.json           # 统一启动配置文件（支持 // 注释；修改后直接 ./run_m2dgr.sh 生效）
-├── convert_bag.sh            # M2DGR ROS 1 .bag → ROS 2 bag（剥离相机，只保留雷达与 IMU）
-├── run_m2dgr.sh              # 一键编译、读 config/launch.json 回放、建图、可视化与精度评测
-├── gt/                       # 仅自带合成测试真值；M2DGR / KITTI 官方真值不入库
-├── bags/                     # 本地 ROS 2 bag，不入库
-├── maps/                     # 关键帧与三维地图归档，不入库
-└── results/                  # 轨迹与评测输出（默认不入库，仅保留 door_02 基线预览图/指标）
-```
-
----
-
-## 环境与编译
-
-- **系统**：Ubuntu 22.04 + ROS 2 Humble
-- **安装 ROS 与 C++ 依赖**：
-
-```bash
-sudo apt update && sudo apt install -y \
-  ros-humble-pcl-conversions ros-humble-tf2-eigen \
-  ros-humble-rviz2 ros-humble-rosbag2 \
-  libpcl-dev libeigen3-dev libusb-1.0-0-dev
-```
-
-- **Python 工具**（转换 M2DGR ROS 1 bag / 可选离线评测）：
-
-```bash
-pip install --user rosbags
-pip install --user evo   # 可选
-```
-
-- **编译**（首次编译由 CMake FetchContent 自动拉取 `small_gicp v1.0.0`，建议 Release 构建）：
-
-```bash
-git clone https://github.com/hxfhxy/dynamic-lio-slam.git
-cd dynamic-lio-slam
-
-source /opt/ros/humble/setup.bash
-colcon build --cmake-args -DCMAKE_BUILD_TYPE=Release
-source install/setup.bash
-```
-
----
+</details>
 
 ## 快速开始
 
-### 1. 免数据集一键验通（内置合成验证包）
+### 编译并运行合成数据
+
+开发环境为 Ubuntu 22.04、ROS 2 Humble 和 C++17。安装好 ROS 2 Humble 后，在 Bash 中执行以下命令。首次编译时 CMake 会通过 Git 下载 `small_gicp v1.0.0`。
 
 ```bash
-./run_m2dgr.sh "$PWD/bags/m2dgr_smoke_test"  # 使用合成包验证节点与 TF，并启动 RViz
-./run_m2dgr.sh "$PWD/bags/m2dgr_smoke_test" rviz:=false
+sudo apt update
+sudo apt install -y git build-essential cmake python3-pip python3-colcon-common-extensions \
+  python3-numpy python3-yaml libpcl-dev libeigen3-dev libyaml-cpp-dev libusb-1.0-0-dev \
+  ros-humble-pcl-conversions ros-humble-tf2-eigen ros-humble-yaml-cpp-vendor \
+  ros-humble-rviz2 ros-humble-rosbag2 ros-humble-rosbag2-py ros-humble-sensor-msgs-py
+
+git clone https://github.com/hxfhxy/dynamic-lio-slam.git
+cd dynamic-lio-slam
+source /opt/ros/humble/setup.bash
+colcon build --cmake-args -DCMAKE_BUILD_TYPE=Release
+./run_m2dgr.sh
 ```
 
-### 2. 回放真实 M2DGR 序列
+首次克隆后，脚本会生成合成测试包并打开 RViz2。已有实车数据时，默认顺序为 `gate_01_ros2`、`door_02_ros2`、合成包。要在无图形界面的环境中验证合成数据流程，运行 `./run_m2dgr.sh bags/m2dgr_smoke_test rviz:=false`。
 
-1. 从 [SJTU-ViSYS/M2DGR](https://github.com/SJTU-ViSYS/M2DGR) 下载 `.bag` 及对应 `gt/*.txt`（放至本仓库 `gt/`）。主要调参序列使用带 RTK/INS 真值的 `gate_01`，补充验证使用带 Leica 全站仪真值的 `door_02`。
-2. 提取雷达和 IMU 消息，转换为 ROS 2 bag：
+**播放结束后，在启动终端按一次 `Ctrl+C` 保存地图。** 等待 `[Mapping final]` 打印 `map.pcd` 路径。核对 `[Mapping drain]` 中的 `received` 和 `archived` 一致，且 `pending=0`。后续可直接修改配置并运行 `./run_m2dgr.sh`。[启动配置文件](config/launch.json)
+
+### 回放 M2DGR
+
+从数据集下载所需的 ROS 1 `.bag` 和对应真值文件，将真值按原序列名保存为 `gt/gate_01.txt` 或 `gt/door_02.txt`。转换脚本默认提取雷达、IMU 和可用的 `/scan` 话题。[M2DGR 数据集](https://github.com/SJTU-ViSYS/M2DGR) · [转换脚本](src/my_m2dgr_bringup/scripts/convert_m2dgr_bag.py)
+
+```bash
+# 仅转换 ROS 1 bag 时需要 rosbags
+python3 -m pip install --user rosbags
+./convert_bag.sh /path/to/door_02.bag bags/door_02_ros2
+./run_m2dgr.sh bags/door_02_ros2
+```
+
+对于带 RTK/INS 真值的 `gate_01`，可用以下命令生成 ROS 2 包并运行紧耦合前端。
 
 ```bash
 ./convert_bag.sh /path/to/gate_01.bag bags/gate_01_ros2
-./convert_bag.sh /path/to/door_02.bag bags/door_02_ros2
+./run_m2dgr.sh bags/gate_01_ros2 frontend:=ieskf deskew:=true
 ```
 
-3. 启动回放、3D 建图与实时评测：
+### 回放 KITTI 07
 
-```bash
-# 默认优先使用完整的 gate_01_ros2 及其真值；其次使用 door_02_ros2，最后使用合成包
-./run_m2dgr.sh
-# 主调参序列：同样开启去畸变，分别运行两种前端
-./run_m2dgr.sh bags/gate_01_ros2 gt/gate_01.txt frontend:=gicp deskew:=true
-./run_m2dgr.sh bags/gate_01_ros2 gt/gate_01.txt frontend:=ieskf deskew:=true
-
-# 室外 / 进楼，完整 6-DoF 补充验证
-./run_m2dgr.sh bags/door_02_ros2 gt/door_02.txt
-
-# 室内纯平地大厅，启用 SE(2) 平面约束
-./run_m2dgr.sh bags/hall_01_ros2 gt/hall_01.txt planar:=true
-
-# 消融对照：关 IMU / 关去畸变 / 关源头动静分离
-./run_m2dgr.sh bags/door_02_ros2 gt/door_02.txt use_imu:=false deskew:=false dynamic_filter:=false
-```
-
-### 3. 在 M2DGR 上切换到紧耦合 IESKF
-
-```bash
-./run_m2dgr.sh frontend:=ieskf
-```
-
-如果希望直接用 `./run_m2dgr.sh` 默认启动紧耦合模式，直接把根目录 [config/launch.json](config/launch.json) 中的 `"frontend"` 改为 `"ieskf"` 即可生效，无需重新编译。命令行传 `frontend:=gicp` 可单次切回基线。
-
-回放 `gate_01_ros2` 且选择 IESKF 时，启动文件会在公共参数后加载 [gate_01_ieskf.yaml](src/my_m2dgr_bringup/config/gate_01_ieskf.yaml)。后续针对该序列的调参可直接修改这份预设。显式传入 `params_file` 可指定完整实验配置，例如复现实验前的 IESKF 基线：
-
-```bash
-./run_m2dgr.sh frontend:=ieskf deskew:=true params_file:="$PWD/src/my_m2dgr_bringup/config/m2dgr_params.yaml"
-```
-
-1. [LioFilter](src/my_nav2_frontend/src/lio_filter.cpp) 在首帧雷达坐标系维护 IMU 位姿、速度和两类三轴零偏。初始静止窗口使用 150 条 IMU 样本，估计陀螺仪零偏、重力方向和沿重力轴的加速度偏差。静止时倾角与横向加速度偏差无法独立辨识。重力向量与外参随后固定。
-2. 按雷达时间戳插值 IMU 边界样本，中点积分角速度和比力，同步传播 15×15 协方差。对 M2DGR 以扫描末尾为基准的相对点时间，使用帧内轨迹补偿平移、旋转与雷达杆臂。
-3. [PlaneMatcher](src/my_nav2_frontend/src/plane_matcher.cpp) 每轮从历史关键帧子地图重新找 8 个近邻，按平面厚度、切向支撑范围和残差门限筛选。设 `q = T_imu_lidar · p_lidar`，平面单位法向为 `n`，中心为 `c`。单点残差为 `r = nᵀ(Rq + p − c)`。对右扰动误差 `[δp, δθ, δv, δbg, δba]`，局部雅可比为 `[nᵀ, (q × Rᵀn)ᵀ, 0, 0, 0]`。
-4. 每次迭代在线性化点累加各点的 `HᵀWH` 与 `HᵀWr`，拉回同一预测先验的切空间求解。位置、姿态与速度、零偏之间的交叉协方差使几何观测能够修正整个状态。同一帧只更新一次后验协方差，经过运动门控再提交状态和关键帧。观测不足或跳变时保留上一接受帧。
-5. 当 IMU 样本间隔超过 200 ms，或缓存已淘汰上次接受状态附近的样本时，暂停惯性积分。重新获得至少 50 ms 连续样本后，保留原坐标系、重力和零偏，使用最多 0.5 s 的恒速外推作为初值。开启逐点去畸变时，整帧扫描仍须有完整的 IMU 覆盖。只有通过局部点面匹配和运动门控才恢复发布，日志中可查找 `IESKF recovered`。断流期间位移过大或缺少可匹配平面时，恢复可能失败。
-
-比较回环效果时查看最终日志的 `(Same keyframes)`。评测节点取 `/odom` 和后端 `/mapping/trajectory` 共有且能匹配真值的时间戳，分别做固定尺度的 SE(3) 对齐，报告前端和优化后的三维、水平、垂直 RMSE 及最大三维误差。全频 `/odom` 的统计还包含非关键帧，适合单独评估前端。初始化期间暂不发布里程计和 TF，动态点节点可能短暂提示等待 `odom`。
-
-### 4. 一键拉取并回放 KITTI Odometry `07`（695 m 城市大闭环）
-
-内置脚本支持通过 HTTP Range 只拉取官方 S3 中的 64 线 Velodyne 点云与 100 Hz OXTS IMU（跳过 2.3 GB 相机图像，生成约 2.0 GB ROS 2 bag + TUM 真值）：
+下载脚本按 HTTP Range 提取 Velodyne 点云和 OXTS IMU，生成 ROS 2 bag 和底盘坐标系的 TUM 真值。下列命令使用 KITTI 外参和适合运动起步的 GICP 配置。[下载脚本](src/my_m2dgr_bringup/scripts/download_kitti_07_bag.py)
 
 ```bash
 source /opt/ros/humble/setup.bash
-python3 src/my_m2dgr_bringup/scripts/download_kitti_07_bag.py --bag-out bags/kitti_07_ros2 --gt-out gt/kitti_07.txt
-
-# run_m2dgr.sh 自动识别 kitti* 前缀并切换至 KITTI 官方外参与参数预设
-./run_m2dgr.sh bags/kitti_07_ros2
+python3 src/my_m2dgr_bringup/scripts/download_kitti_07_bag.py \
+  --bag-out bags/kitti_07_ros2 --gt-out gt/kitti_07.txt
+./run_m2dgr.sh bags/kitti_07_ros2 frontend:=gicp
 ```
 
-### 常用启动参数（`config/launch.json` 与命令行覆盖）
+## 启动配置
 
-所有启动开关集中放在根目录的 [config/launch.json](config/launch.json)（支持 `//` 注释，改完直接运行 `./run_m2dgr.sh` 生效，无需重新编译；底层节点算法参数仍保持 ROS 2 原生 YAML 放在 `src/my_m2dgr_bringup/config/`）。
+统一入口为 [config/launch.json](config/launch.json)，支持 `//` 和 `/* … */` 注释。JSON 内的相对路径从仓库根目录解析，命令行中的相对路径从当前目录解析。命令行参数仅覆盖本次启动。可用 `./run_m2dgr.sh --dry-run` 检查路径和启动参数，用 `--config 路径` 指定另一份配置。
 
-也可以用 `--dry-run` 预览实际启动命令、用 `--config path/to/custom.json` 指定其他预设，或在命令行传位置参数与 `key:=value` 单次临时覆盖 `config/launch.json`：
+例如，以下内容可单独保存为 `config/door_02.json`，再运行 `./run_m2dgr.sh --config config/door_02.json`。省略的字段使用解析器内置默认值。
 
-| 参数 | 默认 | 说明 |
-|---|---:|---|
-| `dataset` | `m2dgr` | 数据集预设：`m2dgr` 或 `kitti`（`kitti*` 包名自动启用） |
-| `rate` | `1.0` | bag 回放倍速 |
-| `load_path` | 空 | 建图时留空。历史关键帧归档或快照支持自动全局定位，独立 PCD 需要给初值 |
-| `start_offset` | `0.0` | 从 bag 第几秒开始回放。运动中冷启动建议用 GICP |
-| `params_file` | 按数据集选择 | 显式提供完整 YAML 参数配置时，跳过 `gate_01` 的自动 IESKF 预设 |
-| `frontend` | YAML 中的 `gicp` | 可选 `ieskf`，要求静止起步、启用 IMU、6-DoF 和局部子地图 |
-| `planar` | `false` | `true` 强制平面 SE(2) 位姿（室内平地推荐） |
-| `use_imu` | `true` | GICP 使用角速度，IESKF 使用角速度和线加速度 |
-| `deskew` | 按预设 | 逐点 IMU 去畸变（`m2dgr` 默认 `true`，`kitti` sync 包默认 `false`） |
-| `rtk_reference` | `xsens_imu` | M2DGR RTK/INS 真值参考点假设，可设为 `gnss_antenna` 检查杆臂敏感性 |
-| `dynamic_filter` | `true` | 源头 `StaticDynamicFilter` 动静分离 |
-| `loop_closure` | `true` | 3D 回环检测 + 6-DoF 位姿图优化 + 全局体素地图重建 |
-| `rviz` | `true` | 是否启动 RViz2（`m2dgr_3d.rviz`，3D Orbit 视角） |
-| `points_topic` | `/velodyne_points` | 3D 点云输入话题 |
-| `imu_topic` | 按预设 | IMU 输入话题（`m2dgr` 为 `/handsfree/imu`，`kitti` 为 `/kitti/imu`） |
+```json
+{
+  "bag": "bags/door_02_ros2",
+  "frontend": "ieskf",
+  "use_imu": true,
+  "deskew": true,
+  "dynamic_filter": true,
+  "loop_closure": true,
+  "rviz": true
+}
+```
 
-完整参数见 [m2dgr_replay.launch.py](src/my_m2dgr_bringup/launch/m2dgr_replay.launch.py)。
+| 配置项 | 默认值 | 用途 |
+|---|---|---|
+| `bag`、`gt_file` | 自动查找 | 指定含 `metadata.yaml` 的 ROS 2 包目录。真值按去掉 `_ros2` 后缀的名称匹配 `gt/<序列>.txt` |
+| `dataset` | 自动识别 | 目录名以 `kitti` 开头选择 `kitti`，其余选择 `m2dgr` |
+| `frontend` | 跟随预设，默认 `gicp` | `ieskf` 要求 `use_imu=true`、`planar=false` 和 `scan_to_submap` |
+| `use_imu`、`deskew` | `true`、自动 | M2DGR 默认逐点去畸变，KITTI 同步包默认关闭 |
+| `planar` | `false` | GICP 可在平坦场景启用 SE(2) 约束 |
+| `dynamic_filter` | `true` | 控制源头动静分离节点，后端清障由 YAML 独立控制 |
+| `loop_closure` | `true` | 建图时启用回环检测、位姿图优化和地图重建 |
+| `load_path` | 空 | 填历史归档、快照或独立 PCD，进入只读定位 |
+| `archive_dir`、`output_traj` | 自动生成 | 建图归档目录和 TUM 轨迹文件。自动路径遇到同名结果会添加时间戳 |
+| `rate`、`start_offset` | `1.0`、`0.0` | 回放倍速和起始偏移秒数 |
+| `rviz` | `true` | 启动 RViz2，批量实验或无显示环境可设为 `false` |
+| `rtk_reference` | `xsens_imu` | RTK/INS 参考点假设，另可选 `gnss_antenna` |
+| `gt_diagnostic_offset_sec` | `0.0` | 额外评估真值时间偏移，正式指标使用原始时间戳 |
+| `points_topic`、`imu_topic` | `/velodyne_points`、自动 | M2DGR 选 `/handsfree/imu`，KITTI 选 `/kitti/imu` |
+| `lidar_frame`、`imu_frame` | `velodyne`、`imu_link` | 与输入消息的传感器坐标系匹配 |
+| `params_file` | 按数据集选择 | 指定完整 YAML 时跳过 `gate_01` 专用预设 |
 
----
+### 算法参数与清障开关
 
-## 在已有三维地图里定位
+启动脚本直接读取源码目录下的参数文件。M2DGR 公共配置使用 150 个 IMU 样本进行静止初始化。`gate_01_ros2` 选择 IESKF 时会额外加载专用预设，改用 50 个初始化样本，并调整点面匹配、局部子地图和回环约束。KITTI 预设为可选的 IESKF 配置了运动初始化。[M2DGR 参数](src/my_m2dgr_bringup/config/m2dgr_params.yaml) · [gate_01 预设](src/my_m2dgr_bringup/config/gate_01_ieskf.yaml) · [KITTI 参数](src/my_m2dgr_bringup/config/kitti_params.yaml)
 
-运行 `./run_m2dgr.sh` 时默认读取根目录 [config/launch.json](config/launch.json)（底层节点参数读取源码目录里的 [M2DGR 参数](src/my_m2dgr_bringup/config/m2dgr_params.yaml) 或 [KITTI 参数](src/my_m2dgr_bringup/config/kitti_params.yaml)）。在 `config/launch.json` 中填写 `"load_path"` 即可切换为只读全局定位，留空继续建图；命令行传 `load_path:=...` 可临时覆盖配置。定位模式只读取历史地图，不写新关键帧，不执行在线回环优化。
+| 处理阶段 | 配置位置 | 对地图的影响 |
+|---|---|---|
+| 源头动静分离 | JSON 的 `dynamic_filter` | 发布动态目标包络，影响局部子图和归档关键帧的输入点云 |
+| 历史体素清障 | YAML 的 `cloud_mapper.ros__parameters.remove_dynamic_voxels` | 使用后续关键帧的有限回波清理旧体素 |
+| 地图输出过滤 | 同一 YAML 节点的 `min_voxel_points` | 按体素累计点数筛选输出，默认阈值为 2，首帧可直接显示 |
+
+做后端消融时固定前端和关键帧输入。主项目启用清障时使用 `FiniteReturns`，独立库默认使用 `AdaptiveFiniteReturns`，后者会复验长期占据和近地体素。[主项目清障实现](src/my_nav2_mapping/dynamic_voxel_mapping/src/voxel_map.cpp) · [独立清障库及消融结果](https://github.com/hxfhxy/dynamic-voxel-mapping)
+
+<details>
+<summary>单次覆盖示例，包括前端切换、平面约束与消融</summary>
 
 ```bash
-# 先运行一次建图，记下终端打印的实际归档路径。相同名称已存在时会自动加时间戳。
+# 固定同一条序列，分别运行 GICP 和使用公共参数的 IESKF
+./run_m2dgr.sh bags/gate_01_ros2 frontend:=gicp deskew:=true
+./run_m2dgr.sh bags/gate_01_ros2 frontend:=ieskf deskew:=true \
+  params_file:=src/my_m2dgr_bringup/config/m2dgr_params.yaml
+
+# 平坦室内场景
+./run_m2dgr.sh bags/hall_01_ros2 frontend:=gicp planar:=true
+
+# 关闭 GICP 的 IMU 辅助、去畸变与源头动静分离
+./run_m2dgr.sh bags/door_02_ros2 frontend:=gicp use_imu:=false deskew:=false dynamic_filter:=false
+```
+
+启动参数合并和节点启动逻辑可查阅 [配置解析器](src/my_m2dgr_bringup/scripts/resolve_launch_config.py) 与 [ROS 2 启动文件](src/my_m2dgr_bringup/launch/m2dgr_replay.launch.py)。
+
+</details>
+
+## 输出与地图快照
+
+建图过程中，`cloud_mapper` 按编号归档关键帧，接收队列最多缓存 128 帧。回环优化提交后先更新关键帧轨迹和 TF，再按发布频率重建点云。连续回环期间，RViz2 中的地图可能短暂落后于轨迹。
+
+| 默认路径 | 内容 |
+|---|---|
+| `maps/<session>/map.pcd` | 正常退出时生成的最终三维地图 |
+| `maps/<session>/session.yaml` | 建图分辨率、清障模式开关与输出阈值等参数 |
+| `maps/<session>/keyframes/<id>/` | 传感器系 `cloud.pcd` 和对应的 `pose.yaml` |
+| `maps/<session>/trajectory_lidar_ns.txt` | 收尾后的雷达位姿，依次为纳秒时间戳、xyz、四元数 xyzw |
+| `results/<session>_traj_est.txt` | 前端全频底盘里程计，TUM 格式，时间单位为秒 |
+| `results/<session>_traj_est_slam.txt` | 建图模式的后端关键帧底盘轨迹 |
+| `results/<session>_traj_est_map.txt` | 定位模式的全局底盘轨迹 |
+
+新归档在加载时使用记录的清障和输出阈值，缺少这些字段的旧归档使用当前加载参数。需要在运行中保存快照时，从仓库根目录打开另一个终端，指定新的快照目录。
+
+```bash
+source /opt/ros/humble/setup.bash
+source install/setup.bash
+ros2 service call /mapping/save_map my_nav2_interfaces/srv/MapFile "{path: '$PWD/maps/door_02_snapshot'}"
+```
+
+### RViz2 图层
+
+固定坐标系为 `map`。只看最终点云时，在 Displays 面板仅勾选 **Global 3D Map**。查看动态物体时打开 **Dynamic Obstacles** 和 **Dynamic Tracks**。[RViz2 配置](src/my_m2dgr_bringup/rviz/m2dgr_3d.rviz)
+
+| 话题 | 显示内容 |
+|---|---|
+| `/mapping/map` | 按 Z 高度着色的全局三维地图 |
+| `/mapping/trajectory`、`/mapping/loop_edges` | 雷达轨迹和已接受的回环约束 |
+| `/dynamic_points`、`/dynamic_markers`、`/static_points` | 当前动态点、跟踪框和可选的静态扫描 |
+| `/m2dgr/gt_path` | 参考轨迹。带杆臂的 M2DGR 真值需要积累足够运动后才显示 |
+
+### 轨迹评测
+
+提供匹配的真值文件后，评测节点会输出 `[M2DGR Eval Final]`。评价前端精度查看 `Open-Loop /odom`。比较回环前后的变化查看 `Same keyframes`，两条轨迹使用相同时间戳，分别进行固定尺度 SE(3) 对齐。[评测实现](src/my_m2dgr_bringup/scripts/m2dgr_gt_eval.py)
+
+- `door_02.txt` 的 Leica 真值按北、东、高顺序记录棱镜位置。评测器将其转换为 ENU，并将估计的底盘位姿换算到棱镜参考点。
+- `gate_01.txt` 的 RTK/INS 位置由 ECEF 转为局部 ENU，再根据 `rtk_reference` 补偿对应杆臂。保留原始序列文件名，便于评测器识别真值格式。
+- KITTI 07 下载脚本直接生成底盘参考点的 TUM 真值。可使用下列命令额外检查全频里程计，将估计轨迹路径替换为本次实际输出。
+
+```bash
+python3 -m pip install --user evo
+evo_ape tum gt/kitti_07.txt results/kitti_07_ros2_traj_est.txt -a -p
+```
+
+M2DGR 的正式评测使用工程内置的坐标转换、杆臂补偿和真值插值。若使用外部工具复核，请先统一两条轨迹的坐标轴、参考点与采样时刻。
+
+## 历史地图定位
+
+在 `config/launch.json` 中将 `bag` 设为待定位的序列，`load_path` 指向已有地图，运行 `./run_m2dgr.sh`。定位模式只读历史地图，关闭关键帧归档和在线回环优化。也可以用下面的命令逐次覆盖配置。
+
+```bash
+# 首次建图时保持 load_path 为空。播放结束后按 Ctrl+C，记下终端打印的实际归档路径。
 ./run_m2dgr.sh bags/gate_01_ros2 frontend:=ieskf
 
 # 将路径替换成上次完整建图生成的目录。程序等历史索引加载完成后再播放。
@@ -257,7 +220,7 @@ python3 src/my_m2dgr_bringup/scripts/download_kitti_07_bag.py --bag-out bags/kit
 
 | 历史数据 | 初始化流程 |
 |---|---|
-| 含 `session.yaml` 与 `keyframes/` 的归档 | 用归档位姿重新投影点云，加载关键帧索引。老版本标为 `odom` 的历史坐标保留数值并发布在 `map` |
+| 含 `session.yaml` 与 `keyframes/` 的归档 | 用归档位姿重新投影点云，加载关键帧索引。早期版本标为 `odom` 的历史坐标保留数值并发布在 `map` |
 | 含 `metadata.yaml`、`map.pcd` 与关键帧的快照 | 直接显示保存的点云，使用关键帧全局搜索。传入快照里的 `map.pcd` 也会读取整份快照 |
 | 独立 PCD 或无关键帧的快照 | 在 RViz2 的 `2D Pose Estimate` 上点选底盘位置并拖出车头朝向。可向 `/initialpose` 发送 `map` 系底盘三维初值。需接近真实位置并通过 GICP 验证 |
 
@@ -265,53 +228,120 @@ python3 src/my_m2dgr_bringup/scripts/download_kitti_07_bag.py --bag-out bags/kit
 
 ```bash
 ros2 service call /mapping/load_map my_nav2_interfaces/srv/MapFile "{path: '$PWD/maps/gate_01_ros2'}"
-ros2 topic echo /localization/status --qos-durability transient_local
+ros2 topic echo /localization/status --once --qos-durability transient_local
 ros2 run tf2_ros tf2_echo map base_footprint
 ```
 
 ### 定位与 TF
 
-- [MapLocalizer](src/my_nav2_mapping/src/map_localizer.cpp) 在全部历史关键帧上比较 Scan Context，估计候选位置与朝向，用邻近关键帧子地图进行 GICP 验证。默认连续两帧通过后开始跟踪，随后用里程计预测和地图配准更新位置。算法不读取历史时间戳来查询位置，GNSS 真值只用于评测。
-- `/localization/status` 从 `searching` 进入 `verifying` 和 `tracking`。少量匹配失败时 `degraded` 暂用最近一次校正。连续失败 3 次，或里程计继续前进而有效配准过期 2 秒，停止广播新全局位姿并重新搜索。纯 PCD 会等待 `waiting_for_initialpose`。定位前不会用单位变换假装已定位。TF 缓冲区可能仍保留之前的数据，请同时检查状态与时间戳。
+- 定位器在全部历史关键帧上比较 Scan Context，估计候选位置与朝向，用邻近关键帧子地图进行 GICP 验证。默认连续两帧通过后开始跟踪，随后用里程计预测和地图配准更新位置。[MapLocalizer 实现](src/my_nav2_mapping/src/map_localizer.cpp)
+- `/localization/status` 从 `searching` 进入 `verifying` 和 `tracking`。少量匹配失败时 `degraded` 暂用最近一次校正。连续失败 3 次，或里程计继续前进而有效配准过期 2 秒，停止广播新全局位姿并重新搜索。纯 PCD 会等待 `waiting_for_initialpose`。全局校正通过验证后开始发布 `map → odom`。TF 缓冲区可能仍保留之前的数据，请同时检查状态与时间戳。
 - 前端发布 `odom → base_footprint`，两段静态外参连接 `base_footprint → imu_link → velodyne`。只有 `cloud_mapper` 发布 `map → odom`。建图时使用位姿图校正，定位时采用同一雷达时间戳的 `T_map_odom = T_map_lidar × inverse(T_odom_lidar)`，并随每帧 `/odom` 更新时间戳。静止时前端通过 `/frontend/localization_scan` 补充观测，不进入建图归档。
 - RViz2 固定坐标系为 `map`，白线 `/mapping/trajectory` 在定位模式下只画本次配准成功的雷达轨迹。底盘全局位姿为 `/localization/pose`（`geometry_msgs/PoseStamped`）。`*_traj_est.txt` 保留原始里程计，`*_traj_est_map.txt` 记录定位模式下的全局底盘轨迹。
 
 ### 同一录制序列复测
 
-用 `gate_01` 的 296 帧 IESKF 历史归档回放验证。IESKF 从头启动得到 1,713 个全局位姿，采用 GNSS 天线参考点假设、经固定尺度 SE(3) 对齐的三维 ATE RMSE 约 8.6 cm。GICP 从第 60 秒开始，约 0.50 秒后完成定位。直接比较 200 个时间戳相差小于 1 ms 的历史底盘位姿，未经轨迹对齐的三维位置差 RMSE 为 6.55 cm。该结果用于检查历史地图坐标一致性，同一录制重复使用，不能代表跨时段泛化精度。
+用 `gate_01` 的 296 帧 IESKF 历史归档回放验证。IESKF 从头启动得到 1,713 个全局位姿，采用 GNSS 天线参考点假设、经固定尺度 SE(3) 对齐的三维 ATE RMSE 约 8.6 cm。GICP 从第 60 秒开始，约 0.50 秒后完成定位。直接比较 200 个时间戳相差小于 1 ms 的历史底盘位姿，未经轨迹对齐的三维位置差 RMSE 为 6.55 cm。本次复用同一录制序列，衡量历史地图坐标的一致性。跨时段定位精度仍需单独测试。
 
-## 输出与地图快照
+## 系统架构
 
-建图时，接收队列最多缓存 128 帧。队列满时等待空位，按编号顺序归档。回环优化完成后立即发布更新的关键帧轨迹和 TF 修正。点云单独按发布频率增量投影，回环修改历史位姿时从头重放清障，连续回环期间 RViz 中的点云可能暂时落后于轨迹。新归档在 `session.yaml` 中记录 `remove_dynamic_voxels` 和 `min_voxel_points`，旧归档按当前加载参数重建。
-
-完整回放后按一次 Ctrl+C，等待终端出现 `[Mapping final]`。节点会先处理已接收的关键帧，打印 `[Mapping drain]` 中的接收数、归档数、剩余数和峰值。归档根目录下的 `trajectory_lidar_ns.txt` 保存最终雷达位姿，列顺序为纳秒时间戳、xyz、四元数 xyzw。`map.pcd` 保存最终点云。评测读取这份轨迹生成底盘坐标的 `*_slam.txt`。直接强杀进程会跳过收尾，已写入的关键帧仍可从归档目录重建。
-
-- **TUM 轨迹**：`results/<session>_traj_est.txt`（同名已存在时自动加时间戳）
-- **三维地图归档**：`maps/<session>/`（含每帧 `keyframes/<id>/{cloud.pcd,pose.yaml}`）
-- **RViz 默认图层**（[m2dgr_3d.rviz](src/my_m2dgr_bringup/rviz/m2dgr_3d.rviz)）：
-  - `/mapping/map`（1 px、Alpha 0.6、固定 `-0.4~6.5 m` Invert Rainbow 色带）
-  - `/mapping/trajectory`（0.06 m 白色估计轨迹）、`/mapping/loop_edges`（金黄/青色回环约束连线与节点）与 `/m2dgr/gt_path`（青绿色官方真值）
-  - `/dynamic_points` 与 `/dynamic_markers`（橙色动态点与跟踪框），另可按需勾选 `/static_points`
-- **保存 PCD 快照**：
-
-```bash
-source /opt/ros/humble/setup.bash && source install/setup.bash
-ros2 service call /mapping/save_map my_nav2_interfaces/srv/MapFile "{path: 'maps/door_02_snapshot'}"
+```mermaid
+flowchart TD
+    L["雷达点云"] --> F["前端 GICP 或 IESKF"]
+    I["IMU"] --> F
+    L --> D["动静分离与多帧跟踪"]
+    D -->|动态目标包络| F
+    F -->|里程计| E["轨迹评测"]
+    GT["数据集真值"] --> E
+    F -->|关键帧| B["建图与关键帧归档"]
+    B --> P["Scan Context + GICP 回环验证"]
+    P -->|通过验证| O["SE(3) 位姿图优化"]
+    B --> M["体素融合与有限回波清障"]
+    O -->|修正历史位姿| M
+    B -->|关键帧轨迹| E
+    M --> V["全局点云与地图快照"]
+    H["历史归档或地图快照"] --> R["只读全局定位"]
+    F -->|当前扫描与里程计| R
 ```
 
-- **离线 `evo` 评测**：
+### 前端与动态过滤
 
-```bash
-evo_ape tum gt/door_02.txt results/door_02_ros2_traj_est.txt -a -p
+- **GICP** 使用陀螺仪旋转预测和逐点旋转补偿，将当前帧与有界关键帧子地图配准。保留地面点提供垂向约束，并按帧间时间检查平移、旋转和 Z 方向跳变。[前端实现](src/my_nav2_frontend/src/gicp_frontend.cpp)
+- **IESKF** 使用陀螺仪和加速度计传播状态，将点到局部平面的残差直接用于迭代更新，联合估计位置、姿态、速度及两类 IMU 零偏。[惯性滤波器](src/my_nav2_frontend/src/lio_filter.cpp) · [平面匹配](src/my_nav2_frontend/src/plane_matcher.cpp)
+- **动态过滤** 利用历史自由空间、二维网格聚类和多帧速度跟踪估计目标区域。`dynamic_point_filter` 查询 `odom → velodyne`，向前端发布 `/dynamic_clusters`。前端写入局部子图和建图关键帧时过滤这些区域内的动态点。[动静分离实现](src/my_nav2_costmap/src/static_dynamic_filter.cpp)
+
+<details>
+<summary>展开 IESKF 的状态传播、去畸变、几何残差与断流恢复</summary>
+
+1. [LioFilter](src/my_nav2_frontend/src/lio_filter.cpp) 在首帧雷达坐标系维护 IMU 位姿、速度和两类三轴零偏。M2DGR 公共配置的初始静止窗口使用 150 条 IMU 样本，估计陀螺仪零偏、重力方向和沿重力轴的加速度偏差。静止时倾角与横向加速度偏差无法独立辨识。重力向量与外参随后固定。
+2. 按雷达时间戳插值 IMU 边界样本，中点积分角速度和比力，同步传播 15×15 协方差。对 M2DGR 以点云帧头为基准的有符号相对点时间，使用帧内轨迹补偿平移、旋转与雷达杆臂。
+3. [PlaneMatcher](src/my_nav2_frontend/src/plane_matcher.cpp) 每轮从历史关键帧子地图重新找 8 个近邻，按平面厚度、切向支撑范围和残差门限筛选。设 `q = T_imu_lidar · p_lidar`，平面单位法向为 `n`，中心为 `c`。单点残差为 `r = nᵀ(Rq + p − c)`。对右扰动误差 `[δp, δθ, δv, δbg, δba]`，局部雅可比为 `[nᵀ, (q × Rᵀn)ᵀ, 0, 0, 0]`。
+4. 每次迭代在线性化点累加各点的 `HᵀWH` 与 `HᵀWr`，拉回同一预测先验的切空间求解。位置、姿态与速度、零偏之间的交叉协方差使几何观测能够修正整个状态。同一帧只更新一次后验协方差，经过运动门控再提交状态和关键帧。观测不足或跳变时保留上一接受帧。
+5. 当 IMU 样本间隔超过 200 ms，或缓存已淘汰上次接受状态附近的样本时，暂停惯性积分。重新获得至少 50 ms 连续样本后，保留原坐标系、重力和零偏，使用最多 0.5 s 的恒速外推作为初值。开启逐点去畸变时，整帧扫描仍须有完整的 IMU 覆盖。只有通过局部点面匹配和运动门控才恢复发布，日志中可查找 `IESKF recovered`。断流期间位移过大或缺少可匹配平面时，恢复可能失败。
+
+</details>
+
+### 回环与全局地图
+
+1. 在 XY 平面按半径召回候选帧，用 20 × 60 的 Scan Context 描述子估计相似度和偏航初值。对候选局部子图做 GICP 配准，通过内点率、RMSE 和倾角门限筛选回环。[回环检测](src/my_nav2_mapping/src/loop_closure_detector.cpp)
+2. 位姿图联合优化相邻里程计边和回环边，使用 Eigen 稀疏 LDLT 分解、Levenberg–Marquardt 阻尼与 Huber 鲁棒核。优化结果通过收敛及残差检查后提交。[位姿图优化](src/my_nav2_mapping/src/pose_graph_optimizer.cpp)
+3. 按优化后的历史位姿重放关键帧，重建全局体素地图并更新 `map → odom`。M2DGR、KITTI 默认体素边长分别为 5 cm 和 15 cm。地图重建和归档加载复用同一套清障逻辑。[建图会话](src/my_nav2_mapping/src/mapping_session.cpp)
+
+<details>
+<summary>仓库结构与 ROS 2 功能包</summary>
+
+```text
+.
+├── src/
+│   ├── my_nav2_interfaces/   # MappingKeyframe 消息、MapFile 快照服务
+│   ├── my_nav2_frontend/     # GICP、点面 IESKF、IMU 去畸变、关键帧子图
+│   ├── my_nav2_mapping/      # 三维体素建图、回环优化、归档与只读全局定位、map → odom
+│   ├── my_nav2_costmap/      # StaticDynamicFilter 源头动静分离节点
+│   └── my_m2dgr_bringup/     # M2DGR / KITTI 回放 launch、参数、RViz、转包与评测脚本
+├── config/
+│   └── launch.json           # 统一启动配置文件（支持 // 注释。修改后直接 ./run_m2dgr.sh 生效）
+├── convert_bag.sh            # M2DGR ROS 1 .bag → ROS 2 bag（剥离相机，只保留雷达与 IMU）
+├── run_m2dgr.sh              # 一键编译、读 config/launch.json 回放、建图、可视化与精度评测
+├── gt/                       # 仅自带合成测试真值。M2DGR / KITTI 官方真值不入库
+├── bags/                     # 本地 ROS 2 bag，不入库
+├── maps/                     # 关键帧与三维地图归档，不入库
+└── results/                  # 轨迹与评测输出（仓库收录 door_02 基线图、指标和 KITTI 07 回环图）
 ```
 
----
+</details>
 
 ## 实车验证结果
 
-### 1. M2DGR `gate_01`（主要调参序列，172.5 s，1,722 帧 VLP-32C + 24,545 条 IMU）
+[gate_01 前端调参与回环](#m2dgr-gate_01) · [door_02 坡道与去畸变](#m2dgr-door_02) · [KITTI 07 城市回环](#kitti-odometry-07)
 
-2026-12-19 完成原始 16.4 GB ROS 1 bag 下载及 1.81 GB 雷达/IMU ROS 2 bag 转换。官方 RTK/INS 真值包含 18,084 个位姿。两种前端各以 1 倍速全程回放，IMU 和逐点去畸变均开启。对四组开环 `/odom` 的 1,711 个共同雷达帧按原始时间戳插值匹配真值，并分别做固定尺度 SE(3) 刚体对齐。
+ATE 按原始时间戳匹配真值，经固定尺度 SE(3) 对齐后计算位置误差。前端比较取共同的雷达时间戳，回环比较取共同的关键帧。真值只参与评测和离线选参。
+
+### M2DGR gate_01
+
+该序列包含 1,722 帧激光点云和 24,545 条 IMU 数据，时长 172.5 s。下表为前端调参实验，统计 1,711 个共同时间戳。两种参考点假设会改变前端的三维 RMSE 排名，报告结果时需注明 `rtk_reference`。
+
+| 前端 | Xsens 原点三维 RMSE | GNSS 天线原点三维 RMSE | Xsens 最大误差 | Xsens 1 s 位置增量 RMSE |
+|---|---:|---:|---:|---:|
+| 原 GICP | 27.82 cm | 9.91 cm | 61.64 cm | 11.94 cm |
+| 原 IESKF | 29.48 cm | 8.90 cm | 47.49 cm | 9.21 cm |
+| 调参后 IESKF（1 倍速确认） | 28.76 cm | 8.64 cm | 46.80 cm | 9.16 cm |
+
+采用 GNSS 天线参考点假设，另一次回环实验在 310 个相同关键帧上得到以下结果。两个后端各接受 11 条回环约束。
+
+| 同一组关键帧 | 三维 RMSE | 水平 RMSE | 垂直 RMSE | P95 | 最大误差 | 末关键帧误差 |
+|---|---:|---:|---:|---:|---:|---:|
+| 前端 | 9.034 cm | 8.371 cm | 3.397 cm | 14.241 cm | 24.479 cm | 9.259 cm |
+| 原闭环 | 8.917 cm | 8.251 cm | 3.382 cm | 13.631 cm | 25.042 cm | 8.599 cm |
+| 调参后闭环 | 8.815 cm | 8.145 cm | 3.371 cm | 13.458 cm | 24.650 cm | 9.093 cm |
+
+<details>
+<summary>展开参考点选择、初始化样本数、参数筛选及跨序列验证</summary>
+
+官方真值以 WGS84 ECEF 保存位置，评测节点先转换到局部 ENU，再依据 [官方外参](https://github.com/SJTU-ViSYS/M2DGR/blob/main/calibration_results.txt) 补偿底盘至参考点的杆臂。数据发布方确认真值来自 Xsens MTi-680G RTK/INS，但未在 [真值参考系问题](https://github.com/SJTU-ViSYS/M2DGR/issues/23) 中明确说明位置输出所采用的实际杆臂配置。因此默认按 Xsens IMU 原点评估，同时给出天线原点的敏感性结果。两种假设使整体 ATE 的排名发生变化。
+
+#### IMU 初始化
+
+官方 RTK/INS 真值包含 18,084 个位姿。两种前端各以 1 倍速全程回放，IMU 和逐点去畸变均开启。对四组开环 `/odom` 的 1,711 个共同雷达帧按原始时间戳插值匹配真值，并分别做固定尺度 SE(3) 刚体对齐。
 
 | 前端 / IMU 初始化样本 | Xsens 原点三维 RMSE | GNSS 天线原点三维 RMSE | Xsens 原点最大误差 | Xsens 原点 1 s 位置增量 RMSE | 输出帧数 |
 |---|---:|---:|---:|---:|---:|
@@ -322,27 +352,20 @@ evo_ape tum gt/door_02.txt results/door_02_ros2_traj_est.txt -a -p
 
 IESKF 的两种初始化均在完成初始化后连续输出至序列最后一帧。150 样本约 1.1 s 才完成初始化，50 样本约 0.4 s，最终三维 RMSE 接近。以当前 150 样本基线比较，IESKF 的最大误差与约 1 s 的位置增量误差更小。两种参考点均显示这个趋势。
 
-官方真值以 WGS84 ECEF 保存位置，评测节点先转换到局部 ENU，再依据 [官方外参](https://github.com/SJTU-ViSYS/M2DGR/blob/main/calibration_results.txt) 补偿底盘至参考点的杆臂。数据发布方确认真值来自 Xsens MTi-680G RTK/INS，但未在 [真值参考系问题](https://github.com/SJTU-ViSYS/M2DGR/issues/23) 中明确说明位置输出所采用的实际杆臂配置。因此默认按 Xsens IMU 原点评估，同时给出天线原点的敏感性结果。两种假设使整体 ATE 的排名发生变化。
-
 全序列的逐点时间范围为 −105.87 ms 至 +0.643 ms，1,721 帧扫描完整处于 IMU 时间范围内。原始 IMU 角速度积分与 RTK/INS 姿态增量对照时，最小角增量误差对应约 +55 ms 的真值查询时间偏移，正式指标采用零时间偏移。
-
-完整本地结果见 `results/gate_01_comparison_20261219_164300/`（四组参数及轨迹、`metrics.json`、`errors.csv`、`comparison.png`、时间统计与输入校验和）。建图关键帧归档位于 `maps/gate_01_comparison_20261219_164300/`。
 
 #### IESKF 全序列调参（2026-12-19）
 
 使用 `gate_01` 筛选 27 组参数，全程开启逐点去畸变。筛选以 1.25–1.35 倍速回放，保持开环前端和动态点筛选开启，关闭后端回环优化以降低计算开销。26 组完整输出初始化后的雷达帧，过密局部地图的一组存在缺帧。选型依据是两种 RTK/INS 参考点假设下，相对于原 GICP 的最大 RMSE 比值，统一采用原始时间戳与 1,711 个共同帧。最终参数通过正常 `./run_m2dgr.sh frontend:=ieskf deskew:=true` 入口以 1 倍速、开启回环复测。
 
-| 前端 | Xsens 原点三维 RMSE | GNSS 天线原点三维 RMSE | Xsens 最大误差 | Xsens 1 s 位置增量 RMSE |
-|---|---:|---:|---:|---:|
-| 原 GICP | 27.82 cm | 9.91 cm | 61.64 cm | 11.94 cm |
-| 原 IESKF | 29.48 cm | 8.90 cm | 47.49 cm | 9.21 cm |
-| 调参后 IESKF（1 倍速确认） | 28.76 cm | 8.64 cm | 46.80 cm | 9.16 cm |
-
-最终预设 [gate_01_ieskf.yaml](src/my_m2dgr_bringup/config/gate_01_ieskf.yaml) 使用 50 个 IMU 初始化样本、35 m 配准范围、0.10 m 点面残差门限、1.0 m 邻域半径，保存 400 个历史关键帧，每次局部子地图选择最多 12 个关键帧、15 m 半径。1 倍速确认输出 1,718 帧，覆盖初始化后的所有雷达帧。同期复测的 GICP 因单帧平移跳变而拒绝一次更新，共输出 1,721 帧；双方在 1,710 个共同帧上的 RMSE 分别为 Xsens 原点 28.04 / 28.76 cm，GNSS 天线原点 9.61 / 8.64 cm。
+最终预设 [gate_01_ieskf.yaml](src/my_m2dgr_bringup/config/gate_01_ieskf.yaml) 使用 50 个 IMU 初始化样本、35 m 配准范围、0.10 m 点面残差门限、1.0 m 邻域半径，前端最多缓存 400 个历史关键帧，每次局部子地图选择最多 12 个关键帧、15 m 半径。1 倍速确认输出 1,718 帧，覆盖初始化后的所有雷达帧。同期复测的 GICP 因单帧平移跳变而拒绝一次更新，共输出 1,721 帧。双方在 1,710 个共同帧上的 RMSE 分别为 Xsens 原点 28.04 / 28.76 cm，GNSS 天线原点 9.61 / 8.64 cm。
 
 以相同的 150 样本静止初始化将筛选出的几何参数应用到独立的 `door_02` 序列，在 1,260 个共同帧上的 Leica 棱镜三维 RMSE 由 7.60 cm 增至 8.22 cm，Z RMSE 由 1.00 cm 降至 0.61 cm。因此 `gate_01` 的专用 IESKF 预设按数据集加载，`door_02` 继续作为参数泛化验证序列。
 
-所有实验的参数、日志、轨迹和排名位于本地 `results/gate_01_tuning_20261219_165601/`，其中 `comparison.png` 为最终对照图，`metrics.json` 与 `ranking.csv` 为筛选结果，`confirmation_pairwise.json` 为同期复测对照，`door_validation/metrics.json` 为补充测试结果。
+</details>
+
+<details>
+<summary>展开回环实验命令、约束权重与求解器参数</summary>
 
 #### 回环约束和位姿图优化（2026-12-20）
 
@@ -362,28 +385,15 @@ IESKF 的两种初始化均在完成初始化后连续输出至序列最后一�
 
 倍率作用于信息矩阵，平移信息为 `scale / clamp(fitness_rmse, 0.06, 0.25)²`，绕雷达局部 Z 轴的旋转信息为 `2000 × scale`。相邻里程计约束和回环候选筛选条件保持不变。先固定回环边筛选参数，再用相同的关键帧点云和前端位姿重放两组后端，重新执行回环检测、配准和优化。真值只用于离线选参和评测。
 
-本次采用 GNSS 天线参考点假设，1 倍速完整回放，逐点去畸变开启。全频 1,718 帧里程计三维 RMSE 为 8.630 cm。下表统一取此次回放的 310 个关键帧，原参数使用记录的原始雷达位姿和点云重跑后端。调参后的在线结果与同输入离线重放结果一致。
+本次采用 GNSS 天线参考点假设，1 倍速完整回放，逐点去畸变开启。全频 1,718 帧里程计三维 RMSE 为 8.630 cm。上方回环对照表统一取此次回放的 310 个关键帧，原参数使用记录的原始雷达位姿和点云重跑后端。调参后的在线结果与同输入离线重放结果一致。
 
-| 同一组关键帧 | 三维 RMSE | 水平 RMSE | 垂直 RMSE | P95 | 最大误差 | 末关键帧误差 |
-|---|---:|---:|---:|---:|---:|---:|
-| 前端 | 9.034 cm | 8.371 cm | 3.397 cm | 14.241 cm | 24.479 cm | 9.259 cm |
-| 原闭环 | 8.917 cm | 8.251 cm | 3.382 cm | 13.631 cm | 25.042 cm | 8.599 cm |
-| 调参后闭环 | 8.815 cm | 8.145 cm | 3.371 cm | 13.458 cm | 24.650 cm | 9.093 cm |
+两组优化均收敛，累计迭代次数从 85 降至 68。原参数单次迭代次数为 7 到 9，低于 25 次上限。原参数在每次优化开始时的最大回环加权残差约 0.39，低于 Huber 阈值 2。调参后关键帧三维 RMSE 比原闭环降低 1.14%，末关键帧误差增加约 0.49 cm。这是调参序列内的对照，跨场景效果还需独立验证。
 
-新旧参数均接受 11 条回环，全部收敛，累计迭代次数从 85 降至 68。原参数单次迭代次数为 7 到 9，低于 25 次上限。原参数在每次优化开始时的最大回环加权残差约 0.39，低于 Huber 阈值 2。调参后关键帧三维 RMSE 比原闭环降低 1.14%，末关键帧误差增加约 0.49 cm。这是调参序列内的对照，跨场景效果还需独立验证。交互图、逐帧误差与日志保存在本地 `results/pgo_gate_20261220/`。
+</details>
 
-### 2. M2DGR `door_02`（补充测试，室外上坡进楼，127 s，1,271 帧 VLP-32C + 18,271 条 IMU）
+### M2DGR door_02
 
-| 版本 | 体素边长 | GICP 未收敛 | 最大单帧 \|dz\| | 轨迹长（GT 55.90 m） | 关键帧 / 体素数 | 3D ATE RMSE |
-|---|---:|---:|---:|---:|---:|---:|
-| 早期基线（升级前对照） | `0.15 m` | 13 帧 | 43.52 cm | 61.19 m | 91 / 30.5 万 | 10.15 cm（ENU 棱镜口径；未换 ENU 旧脚本为 30.6 cm） |
-| **当前版本（保留地面 + Z 门控 + 去重影）** | **`0.05 m`** | **1 帧** | **6.42 cm** | **56.88 m** | **145 / 124.4 万** | **6.73 cm**（XY 5.99 / Z 3.07 cm，P95 10.4 cm，Max 18.3 cm） |
-
-> 评测口径说明：M2DGR `door_02.txt` 为 Leica 全站仪输出的左手系 `(N, E, H)` 棱镜位置；[m2dgr_gt_eval.py](src/my_m2dgr_bringup/scripts/m2dgr_gt_eval.py) 已将前两列换算为右手系 ENU `(E, N, H)` 并叠加 Velodyne 前向棱镜杆臂偏移后做固定尺度 `SE(3)`（`det=+1`）刚体对齐，完整逐帧数据见 [door_02_metrics.json](results/door_02_metrics.json) 与 [door_02_position_errors.csv](results/door_02_position_errors.csv)。
-
-#### 同一批时间戳上的前端对照
-
-在 `door_02` 上分别以 1 倍速重新回放两种前端，取两组 `/odom` 输出时间戳的交集，共 1,259 个样本。使用上述 ENU 棱镜口径和相同真值，各自做一次固定尺度 SE(3) 对齐。以下是单条序列的实验记录，前表的历史结果采用了另一轮回放的完整轨迹。
+这条 127 s 的序列包含室外坡道和建筑入口，共 1,271 帧点云、18,271 条 IMU 数据。下表是两种前端在 1 倍速回放时的同时间戳对照，取 1,259 个共同的底盘位姿，换算至 Leica 棱镜参考点。
 
 | 前端 | 三维 RMSE | 水平 RMSE | 高度 RMSE | 三维误差 P95 |
 |---|---:|---:|---:|---:|
@@ -391,6 +401,23 @@ IESKF 的两种初始化均在完成初始化后连续输出至序列最后一�
 | 点面 IESKF | 7.57 cm | 7.54 cm | 0.68 cm | 12.34 cm |
 
 GICP 输出 1,270 帧，有 1 帧未收敛。IESKF 静止初始化等待了 11 帧，随后连续输出 1,260 帧。此次 IESKF 高度误差较小，水平和三维误差较大，保留 GICP 为默认前端。
+
+2026-12-21 使用 IESKF、150 条 IMU 初始化样本、逐点去畸变、源头动态过滤与有限回波清障进行独立复测。1,260 帧里程计的三维 ATE RMSE 为 **7.59 cm**，146 个关键帧全部归档，最终地图含 674,763 个点。此次未接受回环约束，前后端在同一批关键帧上的 RMSE 均为 8.16 cm。
+
+<details>
+<summary>展开首页历史 GICP 基线与早期版本的完整轨迹对比</summary>
+
+| 版本 | 体素边长 | GICP 未收敛 | 最大单帧 \|dz\| | 轨迹长（GT 55.90 m） | 关键帧 / 体素数 | 3D ATE RMSE |
+|---|---:|---:|---:|---:|---:|---:|
+| 早期基线（升级前对照） | `0.15 m` | 13 帧 | 43.52 cm | 61.19 m | 91 / 30.5 万 | 10.15 cm（ENU 棱镜口径） |
+| **2026-12-15 GICP（保留地面 + Z 门控 + 去重影）** | **`0.05 m`** | **1 帧** | **6.42 cm** | **56.88 m** | **145 / 124.4 万** | **6.73 cm**（XY 5.99 / Z 3.07 cm，P95 10.4 cm，Max 18.3 cm） |
+
+首页的 6.73 cm 使用历史 GICP 回放中可匹配的 1,257 个位置。上方 6.30 cm 来自另一次回放中两个前端共有的 1,259 个位置。[历史指标](results/door_02_metrics.json) · [逐帧数据](results/door_02_position_errors.csv)
+
+</details>
+
+<details>
+<summary>展开 IESKF 参数敏感性、时间同步与去畸变实验</summary>
 
 #### IESKF 参数敏感性（2026-12-19）
 
@@ -406,7 +433,7 @@ GICP 输出 1,270 帧，有 1 帧未收敛。IESKF 静止初始化等待了 11 �
 
 关闭逐点去畸变的实验命令为 `./run_m2dgr.sh bags/door_02_ros2 frontend:=ieskf deskew:=false`。IMU 惯性传播和点面 IESKF 更新依然开启。噪声、邻域和体素参数在本序列上的影响较小，去畸变与参考时间的关系值得继续核实。
 
-离线将 Leica 真值查询时间平移约 +165 ms 时，原 IESKF 的拟合误差降到 3.66 cm，而关闭去畸变时对应的最小拟合误差为 4.26 cm（+105 ms）。这组偏移由本序列误差搜索得到，仅用于时间敏感性诊断。正式评测保持原始时间戳，默认仍开启逐点去畸变。两组配准的 IMU 角速度积分对照也支持保留去畸变设置。全部实验配置、评测、轨迹和日志存放于本地 `results/tuning_door_02_20261219_105400/`。
+离线将 Leica 真值查询时间平移约 +165 ms 时，原 IESKF 的拟合误差降到 3.66 cm，而关闭去畸变时对应的最小拟合误差为 4.26 cm（+105 ms）。这组偏移由本序列误差搜索得到，仅用于时间敏感性诊断。正式评测保持原始时间戳，默认仍开启逐点去畸变。两组配准的 IMU 角速度积分对照也支持保留去畸变设置。
 
 #### 时间同步与去畸变修正（2026-12-19）
 
@@ -429,50 +456,47 @@ GICP 输出 1,270 帧，有 1 帧未收敛。IESKF 静止初始化等待了 11 �
 ./run_m2dgr.sh bags/door_02_ros2 frontend:=ieskf deskew:=true gt_diagnostic_offset_sec:=0.18
 ```
 
-原始时间统计、两个独立时序检验、完整轨迹、对照图与复测日志位于本地 `results/timing_audit_door_02_20261219_110443/`。
+</details>
 
-### 3. KITTI Odometry `07`（城市街区 695 m 闭环，115 s，1,101 帧 HDL-64E + 11,532 条 IMU）
+### KITTI Odometry 07
+
+这条城市街区路线约 695 m，时长 115 s，包含 1,101 帧 HDL-64E 点云和 11,532 条 IMU 数据。历史回放使用 GICP 前端并接受了两条回环约束，分别连接关键帧 365 → 3 和 375 → 0。
+
+**在相同的 382 个关键帧上**，回环优化后，三维 RMSE 下降约 31.1%。主要改善来自高度方向，水平 RMSE 增加约 3.3 cm。
+
+| 轨迹 | 三维 RMSE | 水平 RMSE | 垂直 RMSE | 三维 P95 | 最大三维误差 | 首末位移误差 |
+|---|---:|---:|---:|---:|---:|---:|
+| 前端里程计 | 0.699 m | 0.383 m | 0.585 m | 1.172 m | 1.222 m | 2.014 m |
+| 回环优化后 | **0.482 m** | 0.416 m | **0.243 m** | 0.763 m | 0.963 m | **0.053 m** |
+
+这组数据由同次回放保存的 TUM 轨迹重新计算。以 `*_traj_est_slam.txt` 的时间戳筛选 `*_traj_est.txt`，匹配同一时刻的底盘真值，分别做固定尺度 SE(3) 对齐。首末位移误差单独使用原始轨迹计算，取估计位移向量与真值位移向量之差的模。最后一个关键帧对应的真值位置距起点约 9.44 m，表中的 5.3 cm 描述位移估计误差。
 
 <p align="center">
   <img src="results/kitti_07_loop_closure.png" width="92%" alt="KITTI 07 Open-Loop vs Closed-Loop 3D SLAM" />
 </p>
 
-| 模式 | 3D ATE RMSE | XY RMSE | Z RMSE | 最大 3D 误差 | 起终点 3D 闭环错位（XY / dZ） | 回环触发 |
-|---|---:|---:|---:|---:|---:|---|
-| 开环 LIO（`/odom`，1,101 帧，0 拒帧） | 0.723 m | 0.402 m | 0.601 m | 1.302 m | 2.021 m（1.13 m / -1.68 m） | 无 |
-| **闭环 3D SLAM（PGO + 地图重建，382 KFs）** | **0.482 m** | 0.416 m | **0.243 m** | **0.963 m** | **5.3 cm（4.3 cm / -3.1 cm）** | **2 次真回环，0 误回环**（KF 365→3，KF 375→0 内点率 98.3% / RMSE 0.204 m） |
+历史图中前端使用全部 1,101 帧，三维 RMSE 为 0.723 m，水平为 0.402 m，垂直为 0.601 m。图中后端使用 382 帧。比较优化前后的误差时请采用上表的相同关键帧。
 
-> 注：上述均为轨迹位置误差，不等同于地图几何误差。开启闭环后，695 m 绕圈回到起点时的 2.02 m 错层直接收口 **38 倍至 5.3 cm**，整圈 Z 轴误差下降 **60%**，并在线重建 245 万稠密体素全局地图；同一套配置在无大闭环的 `door_02` 上保持 **0 误回环**。
-
----
-
-## 单元测试
+## 测试
 
 ```bash
-source /opt/ros/humble/setup.bash && source install/setup.bash
+source /opt/ros/humble/setup.bash
+source install/setup.bash
 colcon test --event-handlers console_direct+
 colcon test-result --verbose
 ```
 
-全工作区共 65 项回归测试：前端覆盖 GICP 帧间与子图配准、陀螺仪积分、IESKF 静止/运动初始化、时间插值与断流恢复、杆臂去畸变、点面雅可比数值验证、交叉协方差、重复线性化和拒帧回滚；其他功能包覆盖回环检测、位姿图优化、体素清障、归档与全局定位、动态点过滤以及 `config/launch.json` 解析与评测脚本。
-
----
+测试覆盖前端配准、惯性传播与去畸变、IMU 断流恢复、动态点过滤、关键帧队列、体素清障、回环与位姿图优化、地图归档和重定位，还包括启动配置解析与轨迹评测。2026-12-21 的主工程验证通过全部 14 个 CTest 测试目标，`colcon test-result` 汇总为 65 条测试记录。
 
 ## 已知限制
 
-- 当前为 **rosbag 离线回放**，不含实车闭环控制；
-- IESKF 默认面向静止起步的 M2DGR 回放（虽然代码支持 `lio_initialization_mode: "moving"`，但 KITTI 07 起步已在运动，仍保留 GICP 预设）。IMU 缺口在 50–200 ms 内会跳过缺口扫描并放大预测不确定度；超过 200 ms 时暂停惯性积分，待恢复至少 50 ms 连续样本后通过局部平面匹配与运动门控自动尝试恢复（断流期间位移过大或缺少可匹配平面时恢复可能失败）。
-- `lio_*` 噪声参数为经验初值。局部平面和历史关键帧按固定地图处理，输出协方差只描述此条件下的滤波不确定度，未计入全局地图漂移。
-- 回环检测默认在 2D XY 漂移有界半径内结合 Scan Context 与 GICP 精验，可免疫垂向 Z 漂移和反向重访；若面对极端长距离（数公里级）百米水平漂移，仍需结合全局视觉/语义描述子或 GNSS 先验；
-- 在线去重影覆盖常见移动行人/车辆，长期停放后移走的物体仍需离线清理。
-
----
+- 当前工作流使用实车 rosbag 离线回放。真值和原始数据由使用者从数据集获取，仓库提供合成测试包生成脚本。
+- IESKF 的初始化方式取决于场景。IMU 断流且缺少可匹配平面时，惯性预测恢复可能失败。滤波协方差采用固定局部地图假设，全局地图漂移需另外评估。
+- 回环候选按水平距离筛选，水平漂移超出搜索半径时可能漏检。场景对称、几何退化和重访角度也会影响几何验证。
+- 主工程有限回波清障会保护累计命中 4 帧的体素。长期停留的物体、目标移走后缺少背景回波的区域和未重访区域可能保留残影。
 
 ## 许可与致谢
 
-本仓库代码使用 **MIT License**，详见 [LICENSE](LICENSE)。M2DGR 与 KITTI 原始数据及官方真值均不包含在本仓库中，使用时请遵循对应官方数据集的许可与引用要求。
+代码采用 [MIT License](LICENSE)。项目从 [personal_nav2_robot](https://github.com/hxfhxy/personal_nav2_robot) 的感知、里程计和建图模块发展而来，配准使用 [small_gicp](https://github.com/koide3/small_gicp)，动静分离思路参考 [Dynablox](https://github.com/ethz-asl/dynablox)。
 
-- 实车数据集：[SJTU-ViSYS/M2DGR](https://github.com/SJTU-ViSYS/M2DGR) · [KITTI Odometry](https://www.cvlibs.net/datasets/kitti/eval_odometry.php)
-- 仿真上游工程：[personal_nav2_robot](https://github.com/hxfhxy/personal_nav2_robot)
-- 前端 GICP 配准：[small_gicp](https://github.com/koide3/small_gicp)
-- 源头动静分离思路参考：[Dynablox](https://github.com/ethz-asl/dynablox)
+实车数据的使用和引用遵循各数据集的许可要求。[SJTU-ViSYS/M2DGR](https://github.com/SJTU-ViSYS/M2DGR) · [KITTI Odometry](https://www.cvlibs.net/datasets/kitti/eval_odometry.php)

@@ -22,6 +22,13 @@ Cloud background()
   return cloud;
 }
 
+bool hasNear(const Cloud & cloud, const Eigen::Vector3d & target, double tolerance = .025)
+{
+  return std::any_of(cloud.begin(), cloud.end(), [&](const auto & p) {
+    return (Eigen::Vector3d(p.x, p.y, p.z) - target).norm() < tolerance;
+  });
+}
+
 bool hasPoint(const Cloud & cloud, float x)
 {
   return std::any_of(cloud.begin(), cloud.end(), [x](const auto & p) {
@@ -67,5 +74,90 @@ int main()
     std::cerr << "Stale preflight was accepted\n";
     return EXIT_FAILURE;
   } catch (const std::invalid_argument &) {}
-  std::cout << "Unknown-space preservation, finite-ray clearance and preflight validation passed\n";
+  // A previously persistent voxel can become free. A nearby return in the
+  // same angular bin is insufficient unless its ray crosses the exact voxel.
+  VoxelMap adaptive({.05, 10000, ClearingMode::AdaptiveFiniteReturns});
+  VoxelMap baseline({.05, 10000, ClearingMode::FiniteReturns});
+  const Eigen::Vector3d stable_target(6.01, .01, .21);
+  auto stable = background();
+  stable.emplace_back(stable_target.x(), stable_target.y(), stable_target.z());
+  for (auto * map : {&adaptive, &baseline}) {
+    for (int i = 0; i < 4; ++i) {map->addScan(stable, pose);}
+    for (int i = 0; i < 6; ++i) {map->addScan(background(), pose);}
+  }
+  auto nearby_beam = background();
+  nearby_beam.emplace_back(8.0f, .12f, .28f);
+  for (int i = 0; i < 6; ++i) {adaptive.addScan(nearby_beam, pose);}
+  if (!hasNear(*adaptive.centroids(), stable_target)) {
+    std::cerr << "An adjacent beam or unknown direction erased a persistent voxel\n";
+    return EXIT_FAILURE;
+  }
+  auto crossing = background();
+  const Eigen::Vector3d farther = stable_target * 1.5;
+  crossing.emplace_back(farther.x(), farther.y(), farther.z());
+  for (auto * map : {&adaptive, &baseline}) {
+    for (int i = 0; i < 5; ++i) {map->addScan(crossing, pose);}
+  }
+  if (hasNear(*adaptive.centroids(), stable_target) ||
+    !hasNear(*baseline.centroids(), stable_target))
+  {
+    std::cerr << "Persistent obstacle revalidation failed\n";
+    return EXIT_FAILURE;
+  }
+
+  // Semi-static object staying for 50 frames and then leaving must clear on the
+  // 6th cumulative exact-ray pass (even with intermittent missing-beam gaps),
+  // while re-hitting a static object resets clear_misses so it survives.
+  {
+    VoxelMap semi({.05, 10000, ClearingMode::AdaptiveFiniteReturns});
+    for (int i = 0; i < 50; ++i) {semi.addScan(stable, pose);}
+    for (int pass = 1; pass <= 5; ++pass) {
+      semi.addScan(crossing, pose);
+      if (pass % 2 == 0) {semi.addScan(background(), pose);}  // beam gap must not reset
+      if (!hasNear(*semi.centroids(), stable_target)) {
+        std::cerr << "Semi-static voxel cleared too early on pass " << pass << "\n";
+        return EXIT_FAILURE;
+      }
+    }
+    semi.addScan(crossing, pose);  // 6th cumulative exact-ray pass
+    if (hasNear(*semi.centroids(), stable_target)) {
+      std::cerr << "Semi-static 50-frame voxel failed to clear on 6th exact-ray pass\n";
+      return EXIT_FAILURE;
+    }
+
+    VoxelMap rehit_static({.05, 10000, ClearingMode::AdaptiveFiniteReturns});
+    for (int i = 0; i < 50; ++i) {rehit_static.addScan(stable, pose);}
+    for (int i = 0; i < 3; ++i) {rehit_static.addScan(crossing, pose);}
+    rehit_static.addScan(stable, pose);  // re-hit resets clear_misses
+    for (int i = 0; i < 3; ++i) {rehit_static.addScan(crossing, pose);}
+    if (!hasNear(*rehit_static.centroids(), stable_target)) {
+      std::cerr << "Static voxel erased despite re-hit resetting clear_misses\n";
+      return EXIT_FAILURE;
+    }
+  }
+
+  // A real low return 11 cm above the floor must be eligible for clearance,
+  // while the measured floor itself remains protected.
+  Eigen::Isometry3d raised = Eigen::Isometry3d::Identity();
+  raised.translation().z() = 1.;
+  auto floor = background();
+  for (int y = -20; y <= 20; ++y) {floor.emplace_back(-3.f, y*.1f, -1.f);}
+  const Eigen::Vector3d low_sensor(4.01, .01, -.89);
+  const Eigen::Vector3d low_world = raised * low_sensor;
+  auto obstacle = floor;
+  obstacle.emplace_back(low_sensor.x(), low_sensor.y(), low_sensor.z());
+  VoxelMap low({.05, 10000, ClearingMode::AdaptiveFiniteReturns});
+  low.addScan(obstacle, raised);
+  auto floor_return = floor;
+  const Eigen::Vector3d floor_hit = low_sensor / .89;
+  floor_return.emplace_back(floor_hit.x(), floor_hit.y(), floor_hit.z());
+  for (int i = 0; i < 2; ++i) {low.addScan(floor_return, raised);}
+  if (hasNear(*low.centroids(), low_world) ||
+    !hasNear(*low.centroids(), raised * floor_hit))
+  {
+    std::cerr << "Near-ground obstacle clearance or ground protection failed\n";
+    return EXIT_FAILURE;
+  }
+  std::cout << "Unknown-space preservation, finite-ray clearance, stable-voxel & semi-static "
+    "revalidation, near-ground protection and preflight validation passed\n";
 }

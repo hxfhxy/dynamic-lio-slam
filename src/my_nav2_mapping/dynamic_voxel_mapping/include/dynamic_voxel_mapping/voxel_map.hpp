@@ -15,15 +15,16 @@ using Cloud = pcl::PointCloud<pcl::PointXYZ>;
 enum class ClearingMode
 {
   Disabled,
-  FiniteReturns,
-  LegacyOpenSky  // Historical ablation mode, used by the standalone demo.
+  FiniteReturns,       // Historical finite-return baseline.
+  LegacyOpenSky,       // Historical empty-bin baseline.
+  AdaptiveFiniteReturns  // Recheck persistent and near-ground voxels with exact rays.
 };
 
 struct Options
 {
   double voxel_leaf{0.10};
   size_t max_voxels{2000000};
-  ClearingMode clearing{ClearingMode::FiniteReturns};
+  ClearingMode clearing{ClearingMode::AdaptiveFiniteReturns};
 };
 
 // Incremental voxel map. Each instance uses a fixed configuration. Supply

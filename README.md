@@ -133,7 +133,7 @@ python3 src/my_m2dgr_bringup/scripts/download_kitti_07_bag.py \
 | 历史体素清障 | YAML 的 `cloud_mapper.ros__parameters.remove_dynamic_voxels` | 使用后续关键帧的有限回波清理旧体素 |
 | 地图输出过滤 | 同一 YAML 节点的 `min_voxel_points` | 按体素累计点数筛选输出，默认阈值为 2，首帧可直接显示 |
 
-做后端消融时固定前端和关键帧输入。主项目启用清障时使用 `FiniteReturns`，独立库默认使用 `AdaptiveFiniteReturns`，后者会复验长期占据和近地体素。[主项目清障实现](src/my_nav2_mapping/dynamic_voxel_mapping/src/voxel_map.cpp) · [独立清障库及消融结果](https://github.com/hxfhxy/dynamic-voxel-mapping)
+做后端消融时固定前端和关键帧输入。主项目与独立库现已同步默认启用 `AdaptiveFiniteReturns`：对持久占据（`hits >= 4`）与近地体素追加精确射线-AABB 复验，并对有效命中次数设封顶（`cap=5`，久停后移走的半静态目标累计 6 次精确穿透即清除，未扫到时不重置，再次命中才清零）。[主项目清障实现](src/my_nav2_mapping/dynamic_voxel_mapping/src/voxel_map.cpp) · [独立清障库及消融结果](https://github.com/hxfhxy/dynamic-voxel-mapping)
 
 <details>
 <summary>单次覆盖示例，包括前端切换、平面约束与消融</summary>
@@ -493,7 +493,7 @@ colcon test-result --verbose
 - 当前工作流使用实车 rosbag 离线回放。真值和原始数据由使用者从数据集获取，仓库提供合成测试包生成脚本。
 - IESKF 的初始化方式取决于场景。IMU 断流且缺少可匹配平面时，惯性预测恢复可能失败。滤波协方差采用固定局部地图假设，全局地图漂移需另外评估。
 - 回环候选按水平距离筛选，水平漂移超出搜索半径时可能漏检。场景对称、几何退化和重访角度也会影响几何验证。
-- 主工程有限回波清障会保护累计命中 4 帧的体素。长期停留的物体、目标移走后缺少背景回波的区域和未重访区域可能保留残影。
+- 在线动态清障对半静态目标采用有界命中封顶（`cap=5`，离开后累计 6 次精确射线穿透清除），但全程未移动的物体、移走后缺少背景有限回波或超出清障半径的区域，以及未再重访的区域仍会保留残影。
 
 ## 许可与致谢
 

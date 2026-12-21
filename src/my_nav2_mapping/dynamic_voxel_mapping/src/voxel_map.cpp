@@ -7,6 +7,31 @@
 
 namespace dynamic_voxel_mapping
 {
+namespace
+{
+// Test the segment known to be free before a measured return against the
+// world-coordinate voxel. A neighboring beam cannot clear an untouched voxel.
+bool crossesVoxel(const Eigen::Vector3d & origin, const Eigen::Vector3d & direction,
+  double free_length, const Eigen::Vector3d & lower, const Eigen::Vector3d & upper)
+{
+  double entry = 0.0;
+  double exit = free_length;
+  for (int axis = 0; axis < 3; ++axis) {
+    if (std::abs(direction[axis]) < 1e-10) {
+      if (origin[axis] < lower[axis] || origin[axis] > upper[axis]) {return false;}
+      continue;
+    }
+    double near = (lower[axis] - origin[axis]) / direction[axis];
+    double far = (upper[axis] - origin[axis]) / direction[axis];
+    if (near > far) {std::swap(near, far);}
+    entry = std::max(entry, near);
+    exit = std::min(exit, far);
+    if (entry > exit) {return false;}
+  }
+  return entry <= exit;
+}
+}  // namespace
+
 size_t VoxelMap::Hash::operator()(const Index & index) const
 {
   size_t result = std::hash<int64_t>{}(index.x);
@@ -68,6 +93,7 @@ void VoxelMap::integrate(
   }
   const double leaf = options_.voxel_leaf;
   const bool remove_dynamic = options_.clearing != ClearingMode::Disabled;
+  const bool adaptive = options_.clearing == ClearingMode::AdaptiveFiniteReturns;
   const auto & incoming = prepared.cells;
   const int64_t width = std::max<int64_t>(1, std::ceil(5.0 / leaf));
   const auto tile = [width](int64_t v) {return v / width - (v % width < 0);};
@@ -98,9 +124,19 @@ void VoxelMap::integrate(
     constexpr double kClearMaxRange = 10.0;
     constexpr double kVisibilityMargin = 0.25;
     constexpr double kMinDynamicHeight = 0.06;
+    constexpr double kGroundMargin = 0.12;
+    constexpr double kAdaptiveGroundMargin = 0.05;
+    // Cap effective occupancy inertia for adaptive exact-ray clearing so
+    // semi-static objects that stay for many frames and later leave clear
+    // after 6 cumulative exact-ray passes without being reset by beam gaps.
+    constexpr uint32_t kMaxPersistentHits = 5;
 
     std::vector<float> range_img(static_cast<size_t>(kNumAz * kNumEl),
       std::numeric_limits<float>::infinity());
+    // Store actual normalized directions and ranges in addition to the depth
+    // image. Allocate beam buckets only when the adaptive mode needs them.
+    std::vector<std::vector<Eigen::Vector4f>> rays;
+    if (adaptive) {rays.resize(kNumAz * kNumEl);}
     std::vector<double> near_z;
     near_z.reserve(1024);
     auto az_bin = [](double az) {
@@ -122,6 +158,10 @@ void VoxelMap::integrate(
       const int ab = az_bin(std::atan2(point.y, point.x));
       float & slot = range_img[static_cast<size_t>(eb * kNumAz + ab)];
       if (static_cast<float>(r) < slot) {slot = static_cast<float>(r);}
+      if (adaptive) {
+        rays[static_cast<size_t>(eb * kNumAz + ab)].emplace_back(
+          point.x / r, point.y / r, point.z / r, r);
+      }
     }
 
     // Estimate local ground height in the sensor frame to protect the ground on slopes.
@@ -130,7 +170,7 @@ void VoxelMap::integrate(
     if (near_z.size() >= 30) {
       const size_t p5_idx = near_z.size() / 20;
       std::nth_element(near_z.begin(), near_z.begin() + p5_idx, near_z.end());
-      min_dyn_z_sensor = near_z[p5_idx] + 0.12;
+      min_dyn_z_sensor = near_z[p5_idx] + (adaptive ? kAdaptiveGroundMargin : kGroundMargin);
       use_sensor_ground = true;
     }
 
@@ -143,7 +183,7 @@ void VoxelMap::integrate(
     const Eigen::Isometry3d sensor_from_world = pose.inverse();
     const bool allow_sky_clear = options_.clearing == ClearingMode::LegacyOpenSky &&
       cloud.size() >= 100;
-    const auto seenThrough = [&](Cell & cell) {
+    const auto seenThrough = [&](const Index & index, Cell & cell) {
       const Eigen::Vector3d world_pt = cell.sum / static_cast<double>(cell.count);
       if (!use_sensor_ground && world_pt.z() < kMinDynamicHeight) {
         return false;
@@ -174,14 +214,42 @@ void VoxelMap::integrate(
         (std::isfinite(r_min) && r_min > r_vox + kVisibilityMargin) ||
         (allow_sky_clear && el >= kSkyClearMinEl && !std::isfinite(r_min));
       if (seen_through) {
+        const bool near_ground = use_sensor_ground ?
+          ps.z() < min_dyn_z_sensor + kGroundMargin - kAdaptiveGroundMargin :
+          world_pt.z() < .15;
+        if (adaptive && (cell.keyframe_hits >= 4 || near_ground)) {
+          // Persistent and near-ground structures require stronger evidence:
+          // a measured finite ray must traverse the actual voxel bounds.
+          const Eigen::Vector3d lower = leaf * Eigen::Vector3d(index.x, index.y, index.z);
+          const Eigen::Vector3d upper = lower + Eigen::Vector3d::Constant(leaf);
+          bool confirmed = false;
+          for (int de = -1; de <= 1 && !confirmed; ++de) {
+            const int e = eb + de;
+            if (e < 0 || e >= kNumEl) {continue;}
+            for (int da = -1; da <= 1 && !confirmed; ++da) {
+              const int a = (ab + da + kNumAz) % kNumAz;
+              for (const auto & ray : rays[static_cast<size_t>(e * kNumAz + a)]) {
+                const Eigen::Vector3d direction = pose.linear() * ray.head<3>().cast<double>();
+                if (crossesVoxel(sensor_pos, direction, ray.w() - kVisibilityMargin, lower, upper)) {
+                  confirmed = true;
+                  break;
+                }
+              }
+            }
+          }
+          if (!confirmed) {return false;}
+        }
         ++cell.clear_misses;
-        if (cell.clear_misses >= 2 && cell.clear_misses > cell.keyframe_hits) {
+        const uint32_t effective_hits = adaptive ?
+          std::min(cell.keyframe_hits, kMaxPersistentHits) : cell.keyframe_hits;
+        if (cell.clear_misses >= 2 && cell.clear_misses > effective_hits) {
           return true;
         }
       }
       return false;
     };
-    // Visit only nearby, still unstable voxels, not the complete global map.
+    // Visit nearby tiles. The historical modes stop revisiting four-hit
+    // voxels; adaptive clearance keeps them eligible for later exact-ray evidence.
     for (auto x = tile(sx - clear_cells); x <= tile(sx + clear_cells); ++x) {
       for (auto y = tile(sy - clear_cells); y <= tile(sy + clear_cells); ++y) {
         for (auto z = tile(sz - clear_cells); z <= tile(sz + clear_cells); ++z) {
@@ -189,8 +257,8 @@ void VoxelMap::integrate(
           if (found == candidates.end()) {continue;}
           auto & entries = found->second;
           entries.erase(std::remove_if(entries.begin(), entries.end(), [&](auto * entry) {
-            if (entry->second.keyframe_hits >= 4) {return true;}
-            if (incoming.count(entry->first) || !seenThrough(entry->second)) {return false;}
+            if (!adaptive && entry->second.keyframe_hits >= 4) {return true;}
+            if (incoming.count(entry->first) || !seenThrough(entry->first, entry->second)) {return false;}
             const auto key = entry->first;
             voxels.erase(key);
             return true;
@@ -215,7 +283,7 @@ Cloud::Ptr VoxelMap::centroids(uint64_t min_points) const
   cloud->reserve(voxels.size());
   for (const auto & entry : voxels) {
     if (entry.second.count < min_points) {continue;}
-    const Eigen::Vector3d point = entry.second.sum / entry.second.count;
+    const Eigen::Vector3d point = entry.second.sum / static_cast<double>(entry.second.count);
     cloud->push_back(pcl::PointXYZ(point.x(), point.y(), point.z()));
   }
   if (cloud->empty() && !voxels.empty() && min_points > 1) {return centroids(1);}

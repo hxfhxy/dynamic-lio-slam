@@ -97,7 +97,7 @@ MappingSession::MappingSession(std::string frame, double leaf, size_t max_voxels
   }
   projection_.grid = dynamic_voxel_mapping::VoxelMap({
     voxel_leaf_, max_voxels_, remove_dynamic_voxels_ ?
-    dynamic_voxel_mapping::ClearingMode::FiniteReturns :
+    dynamic_voxel_mapping::ClearingMode::AdaptiveFiniteReturns :
     dynamic_voxel_mapping::ClearingMode::Disabled});
   if (enable_loop_closure) {
     if (pgo_options_.max_iterations < 1 || !std::isfinite(pgo_options_.initial_lambda) ||
@@ -290,7 +290,7 @@ Cloud::Ptr MappingSession::Projection::render(const MapData & map, size_t limit)
   const auto root = map.keyframes.empty() ? fs::path{} : map.keyframes.front().directory;
   const dynamic_voxel_mapping::Options options{
     map.voxel_leaf, limit, map.remove_dynamic_voxels ?
-    dynamic_voxel_mapping::ClearingMode::FiniteReturns :
+    dynamic_voxel_mapping::ClearingMode::AdaptiveFiniteReturns :
     dynamic_voxel_mapping::ClearingMode::Disabled};
   const auto & current_options = grid.options();
   if (origin != root || revision != map.revision || grid.scanCount() > map.keyframes.size() ||

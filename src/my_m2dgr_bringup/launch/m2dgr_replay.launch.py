@@ -18,29 +18,92 @@ def _as_bool(value: str) -> bool:
     return value.strip().lower() in ('1', 'true', 'yes', 'on')
 
 
+_DATASET_PRESETS = {
+    'm2dgr': {
+        'params_file': 'm2dgr_params.yaml',
+        'points_topic': '/velodyne_points',
+        'imu_topic': '/handsfree/imu',
+        'lidar_frame': 'velodyne',
+        'imu_frame': 'imu_link',
+        'deskew': True,
+        # M2DGR 官方外参静态 TF 树：
+        #   base_footprint (地面 z=0) -> imu_link (z=0.72 m) -> velodyne ([0.27255, -0.00053, 0.17954]，离地 ~0.90 m)
+        'base_to_imu_args': ['--x', '0.0', '--y', '0.0', '--z', '0.72', '--roll', '0.0', '--pitch', '0.0', '--yaw', '0.0'],
+        'imu_to_lidar_args': [
+            '--x', '0.27255', '--y', '-0.00053', '--z', '0.17954',
+            '--roll', '0.0', '--pitch', '0.0', '--yaw', '0.0',
+        ],
+        'base_to_lidar_xyz': [0.27255, -0.00053, 0.72 + 0.17954],
+    },
+    'kitti': {
+        'params_file': 'kitti_params.yaml',
+        'points_topic': '/velodyne_points',
+        'imu_topic': '/kitti/imu',
+        'lidar_frame': 'velodyne',
+        'imu_frame': 'imu_link',
+        'deskew': False,
+        # KITTI 2011_09_30 官方外参（calib_imu_to_velo.txt 的逆变换），velodyne 离地 ~1.73 m
+        'base_to_imu_args': ['--x', '0.0', '--y', '0.0', '--z', '0.93', '--roll', '0.0', '--pitch', '0.0', '--yaw', '0.0'],
+        'imu_to_lidar_args': [
+            '--x', '0.810544', '--y', '-0.307054', '--z', '0.802724',
+            '--roll', '-0.014824', '--pitch', '0.002036', '--yaw', '0.000755',
+        ],
+        'base_to_lidar_xyz': [0.810544, -0.307054, 0.93 + 0.802724],
+    },
+    'hilti': {
+        'params_file': 'hilti_params.yaml',
+        'points_topic': '/hesai/pandar',
+        'imu_topic': '/alphasense/imu',
+        'lidar_frame': 'PandarXT-32',
+        'imu_frame': 'imu_sensor_frame',
+        'deskew': True,
+        # Hilti 2022 官方标定外参：旋转将 +Z_base 对齐世界垂向 (+Z_lidar)，零平移使 base_footprint 与官方 IMU 真值原点重合
+        'base_to_imu_args': [
+            '--x', '0.0', '--y', '0.0', '--z', '0.0',
+            '--qx', '0.7071068', '--qy', '-0.7071068', '--qz', '0.0', '--qw', '0.0',
+        ],
+        'imu_to_lidar_args': [
+            '--x', '-0.001', '--y', '-0.00855', '--z', '0.055',
+            '--qx', '0.7071068', '--qy', '-0.7071068', '--qz', '0.0', '--qw', '0.0',
+        ],
+        'base_to_lidar_xyz': [0.00855, 0.001, -0.055],
+    },
+}
+
+
 def _launch_setup(context):
     share = Path(get_package_share_directory('my_m2dgr_bringup'))
     dataset = LaunchConfiguration('dataset').perform(context).strip().lower() or 'm2dgr'
-    is_kitti = dataset == 'kitti'
+    if dataset not in _DATASET_PRESETS:
+        raise ValueError(f'dataset must be one of {tuple(_DATASET_PRESETS)}, got {dataset!r}')
+    preset = _DATASET_PRESETS[dataset]
     frontend = LaunchConfiguration('frontend').perform(context).strip().lower()
     if frontend not in ('', 'gicp', 'ieskf'):
         raise ValueError('frontend must be gicp or ieskf')
     config_dir = Path(LaunchConfiguration('config_dir').perform(context) or share / 'config')
-    default_params = config_dir / ('kitti_params.yaml' if is_kitti else 'm2dgr_params.yaml')
+    default_params = config_dir / preset['params_file']
     params_override = LaunchConfiguration('params_file').perform(context).strip()
     params_file = params_override or str(default_params)
     bag_path = LaunchConfiguration('bag').perform(context).strip()
     frontend_params = [params_file]
     mapper_params = [params_file]
-    if not params_override and not is_kitti and Path(bag_path).name == 'gate_01_ros2':
-        selected_frontend = frontend
-        if not selected_frontend:
-            selected_frontend = yaml.safe_load(default_params.read_text())[
-                'gicp_frontend']['ros__parameters'].get('frontend', 'gicp')
+    planar = _as_bool(LaunchConfiguration('planar').perform(context))
+    use_imu = _as_bool(LaunchConfiguration('use_imu').perform(context))
+    yaml_cfg = yaml.safe_load(Path(params_file).read_text()) or {}
+    yaml_frontend = yaml_cfg.get('gicp_frontend', {}).get('ros__parameters', {}).get('frontend', 'gicp')
+    if not frontend and yaml_frontend == 'ieskf' and (not use_imu or planar):
+        frontend = 'gicp'
+        print(
+            f'[m2dgr_replay] Auto-switched frontend from ieskf to gicp '
+            f'(use_imu={use_imu}, planar={planar})',
+            flush=True,
+        )
+    selected_frontend = frontend or yaml_frontend
+    if not params_override and dataset == 'm2dgr' and Path(bag_path).name == 'gate_01_ros2':
         if selected_frontend == 'ieskf':
-            preset = str(config_dir / 'gate_01_ieskf.yaml')
-            frontend_params.append(preset)
-            mapper_params.append(preset)
+            gate_preset = str(config_dir / 'gate_01_ieskf.yaml')
+            frontend_params.append(gate_preset)
+            mapper_params.append(gate_preset)
     gt_file = LaunchConfiguration('gt_file').perform(context).strip()
     output_traj = LaunchConfiguration('output_traj').perform(context).strip()
     archive_dir = LaunchConfiguration('archive_dir').perform(context).strip()
@@ -48,7 +111,7 @@ def _launch_setup(context):
         archive_dir = str(Path(archive_dir).expanduser().resolve())
     reference = LaunchConfiguration('load_path').perform(context).strip()
     if not reference:
-        reference = yaml.safe_load(Path(params_file).read_text()).get(
+        reference = yaml_cfg.get(
             'cloud_mapper', {}).get('ros__parameters', {}).get('load_path', '')
     if reference:
         reference = str(Path(reference).expanduser().resolve())
@@ -58,34 +121,19 @@ def _launch_setup(context):
     if not math.isfinite(start_offset) or start_offset < 0:
         raise ValueError('start_offset must be finite and nonnegative')
     rate = LaunchConfiguration('rate').perform(context).strip() or '1.0'
-    planar = _as_bool(LaunchConfiguration('planar').perform(context))
-    use_imu = _as_bool(LaunchConfiguration('use_imu').perform(context))
     deskew_arg = LaunchConfiguration('deskew').perform(context).strip()
-    deskew = _as_bool(deskew_arg) if deskew_arg else (not is_kitti)
+    deskew = _as_bool(deskew_arg) if deskew_arg else preset['deskew']
     enable_dynamic_filter = _as_bool(LaunchConfiguration('dynamic_filter').perform(context))
     enable_loop_closure = _as_bool(LaunchConfiguration('loop_closure').perform(context))
     use_rviz = _as_bool(LaunchConfiguration('rviz').perform(context))
-    points_topic = LaunchConfiguration('points_topic').perform(context).strip() or '/velodyne_points'
+    points_topic = LaunchConfiguration('points_topic').perform(context).strip() or preset['points_topic']
     imu_topic_arg = LaunchConfiguration('imu_topic').perform(context).strip()
-    imu_topic = imu_topic_arg or ('/kitti/imu' if is_kitti else '/handsfree/imu')
-    lidar_frame = LaunchConfiguration('lidar_frame').perform(context).strip() or 'velodyne'
-    imu_frame = LaunchConfiguration('imu_frame').perform(context).strip() or 'imu_link'
+    imu_topic = imu_topic_arg or preset['imu_topic']
+    lidar_frame = LaunchConfiguration('lidar_frame').perform(context).strip() or preset['lidar_frame']
+    imu_frame = LaunchConfiguration('imu_frame').perform(context).strip() or preset['imu_frame']
 
-    if is_kitti:
-        # KITTI 2011_09_30 官方外参（calib_imu_to_velo.txt 的逆变换），velodyne 离地 ~1.73 m
-        base_to_imu_args = ['--x', '0.0', '--y', '0.0', '--z', '0.93', '--roll', '0.0', '--pitch', '0.0', '--yaw', '0.0']
-        imu_to_lidar_args = [
-            '--x', '0.810544', '--y', '-0.307054', '--z', '0.802724',
-            '--roll', '-0.014824', '--pitch', '0.002036', '--yaw', '0.000755',
-        ]
-    else:
-        # M2DGR 官方外参静态 TF 树：
-        #   base_footprint (地面 z=0) -> imu_link (z=0.72 m) -> velodyne ([0.27255, -0.00053, 0.17954]，离地 ~0.90 m)
-        base_to_imu_args = ['--x', '0.0', '--y', '0.0', '--z', '0.72', '--roll', '0.0', '--pitch', '0.0', '--yaw', '0.0']
-        imu_to_lidar_args = [
-            '--x', '0.27255', '--y', '-0.00053', '--z', '0.17954',
-            '--roll', '0.0', '--pitch', '0.0', '--yaw', '0.0',
-        ]
+    base_to_imu_args = preset['base_to_imu_args']
+    imu_to_lidar_args = preset['imu_to_lidar_args']
 
     actions = [
         Node(
@@ -161,10 +209,7 @@ def _launch_setup(context):
         )
 
     if gt_file or output_traj:
-        base_to_lidar_xyz = (
-            [0.810544, -0.307054, 0.93 + 0.802724] if is_kitti
-            else [0.27255, -0.00053, 0.72 + 0.17954]
-        )
+        base_to_lidar_xyz = preset['base_to_lidar_xyz']
         actions.append(
             Node(
                 package='my_m2dgr_bringup',
@@ -229,7 +274,7 @@ def _launch_setup(context):
 
 def generate_launch_description():
     return LaunchDescription([
-        DeclareLaunchArgument('dataset', default_value='m2dgr', description='Dataset preset: m2dgr or kitti'),
+        DeclareLaunchArgument('dataset', default_value='m2dgr', description='Dataset preset: m2dgr, kitti, or hilti'),
         DeclareLaunchArgument('frontend', default_value='', description='gicp or ieskf, default from YAML'),
         DeclareLaunchArgument('bag', default_value='', description='Path to ROS 2 bag directory to replay'),
         DeclareLaunchArgument('gt_file', default_value='', description='Optional TUM ground-truth .txt file'),
@@ -252,9 +297,9 @@ def generate_launch_description():
         DeclareLaunchArgument('dynamic_filter', default_value='true', description='Enable source-level StaticDynamicFilter'),
         DeclareLaunchArgument('loop_closure', default_value='true', description='Enable 3D loop closure + 6-DoF PGO + global map rebuild'),
         DeclareLaunchArgument('rviz', default_value='true', description='Launch RViz2 3D mapping view'),
-        DeclareLaunchArgument('points_topic', default_value='/velodyne_points', description='Input 3D LiDAR PointCloud2 topic'),
+        DeclareLaunchArgument('points_topic', default_value='', description='Input 3D LiDAR PointCloud2 topic (default depends on dataset preset)'),
         DeclareLaunchArgument('imu_topic', default_value='', description='Input IMU topic (default depends on dataset preset)'),
-        DeclareLaunchArgument('lidar_frame', default_value='velodyne', description='LiDAR sensor frame_id in the bag'),
-        DeclareLaunchArgument('imu_frame', default_value='imu_link', description='IMU sensor frame_id in the bag'),
+        DeclareLaunchArgument('lidar_frame', default_value='', description='LiDAR sensor frame_id in the bag (default depends on dataset preset)'),
+        DeclareLaunchArgument('imu_frame', default_value='', description='IMU sensor frame_id in the bag (default depends on dataset preset)'),
         OpaqueFunction(function=_launch_setup),
     ])

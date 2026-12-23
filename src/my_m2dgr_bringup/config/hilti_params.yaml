@@ -1,0 +1,153 @@
+# Hilti SLAM Challenge 2022 实车手持退化场景参数配置（Hesai PandarXT-32 32 线 + 400 Hz Alphasense BMI085 IMU）
+# 官方标定外参（lidar_calibration.yaml）：
+#   T_imu_lidar: quaternion [x,y,z,w] = [0.7071068, -0.7071068, 0.0, 0.0], translation = [-0.001, -0.00855, 0.055] m
+#   base_footprint -> imu_sensor_frame: rotation = q(imu<-lidar)^-1（使 base_footprint +Z 朝上对齐世界垂直方向），
+#   translation = [0, 0, 0]（使 base_footprint 原点与官方 IMU 真值原点精确重合）
+
+gicp_frontend:
+  ros__parameters:
+    use_sim_time: true
+    points_topic: "/hesai/pandar"
+    imu_topic: "/alphasense/imu"
+    # 默认使用紧耦合 IESKF 抵抗地下室/楼梯退化；消融对比可传 frontend:=gicp
+    frontend: "ieskf"
+    lio_iterations: 5
+    lio_redeskew_keyframes: false
+    lio_min_planes: 40
+    lio_neighbor_radius: 0.9
+    lio_max_residual: 0.18
+    lio_plane_sigma: 0.06
+    lio_plane_min_tangent_variance: 0.0025
+    lio_plane_max_eigen_ratio: 0.10
+    lio_plane_max_normal_variance: 0.0036
+    lio_plane_max_leverage: 4.0
+    lio_gyro_noise: 0.005
+    lio_accel_noise: 0.12
+    lio_gyro_walk: 0.0001
+    lio_accel_walk: 0.004
+    reliable_replay: true
+    use_imu: true
+    # 400 Hz Bosch BMI085 静止起步约 5s（~1997 样本），采样 400 帧（1.0s）完成陀螺仪零偏与重力对齐
+    imu_bias_samples: 400
+    lio_initialization_mode: "stationary"
+    lio_init_samples: 400
+    deskew_points: true
+    # 转换后的 /hesai/pandar time 字段为相对 header.stamp 的秒数（0.0 ~ 0.102 s）
+    point_time_unit: "s"
+    imu_time_offset_sec: 0.0
+    alignment_mode: "scan_to_submap"
+    publish_navigation_odom: true
+    publish_mapping_keyframes: true
+    odom_frame: "odom"
+    base_frame: "base_footprint"
+    # 地下车库/楼梯间包含上下层爬坡（~3.8m 高差），必须放开完整 6-DoF
+    planar_motion_constraint: false
+    # 手持设备操作员躯干与手臂集中在传感器后方（+Y_lidar）0.2~0.6m，保留前方/右侧近墙点云
+    self_filter_min: [-0.50, -0.30, -0.55]
+    self_filter_max: [0.45, 0.62, 0.30]
+    # 手持离地约 1.3m 且下楼梯，保留 -4.0m 内全部地面与台阶参与垂向配准
+    min_registration_height: -4.0
+    max_registration_range: 35.0
+    max_mapping_range: 22.0
+    voxel_leaf: 0.15
+    max_correspondence_distance: 1.5
+    max_iterations: 40
+    num_threads: 4
+    keyframe_translation: 0.25
+    keyframe_rotation: 0.20
+    keyframe_max_count: 250
+    submap_max_keyframes: 30
+    submap_radius: 18.0
+    submap_voxel_leaf: 0.20
+    mapping_keyframe_voxel_leaf: 0.05
+    mapping_keyframe_qos_depth: 250
+    max_jump_linear_speed: 3.5
+    max_jump_angular_speed: 4.0
+    max_jump_linear_margin: 0.25
+    max_jump_angular_margin: 0.25
+    max_jump_translation: 1.00
+    max_jump_rotation: 0.85
+    max_jump_dt: 0.60
+    max_jump_z_speed: 1.8
+    max_jump_z_margin: 0.15
+    max_jump_z: 0.35
+
+dynamic_point_filter:
+  ros__parameters:
+    use_sim_time: true
+    odom_frame: "odom"
+    base_frame: "base_footprint"
+    points_topic: "/hesai/pandar"
+    scan_topic: "/scan"
+    static_points_topic: "/static_points"
+    dynamic_points_topic: "/dynamic_points"
+    static_scan_topic: "/static_scan"
+    dynamic_clusters_topic: "/dynamic_clusters"
+    dynamic_markers_topic: "/dynamic_markers"
+    voxel_xy: 0.12
+    voxel_z: 0.18
+    cluster_cell_xy: 0.16
+    min_cluster_z: 0.20
+    max_cluster_z: 2.00
+    dynamic_mask_min_z: -1.80
+    min_range: 0.65
+    max_range: 10.0
+    free_ray_max_range: 15.0
+    free_ray_clearance: 0.35
+    ray_stride: 2
+    min_free_count: 5
+    min_cluster_points: 10
+    max_cluster_diameter: 1.20
+    min_seed_fraction: 0.50
+    track_match_distance: 0.55
+    track_confirm_speed: 0.20
+    track_confirm_displacement: 0.45
+    track_confirm_frames: 3
+    track_hold_time: 2.5
+    track_lost_timeout: 0.60
+    cluster_padding: 0.15
+    map_window_radius: 14.0
+    reliable_replay: true
+    tf_wait_timeout: 0.06
+    filter_self_box: true
+    self_filter_min: [-0.50, -0.30, -0.55]
+    self_filter_max: [0.45, 0.62, 0.30]
+
+cloud_mapper:
+  ros__parameters:
+    use_sim_time: true
+    map_frame: "map"
+    odom_frame: "odom"
+    load_path: ""
+    localization_candidates: 3
+    localization_half_window: 2
+    localization_sc_distance: 0.22
+    localization_min_overlap: 0.72
+    localization_max_rmse: 0.24
+    localization_confirmations: 2
+    localization_max_misses: 3
+    localization_timeout_sec: 2.0
+    localization_max_update_m: 0.8
+    localization_max_update_rad: 0.2
+    map_voxel_leaf: 0.05
+    max_voxels: 5000000
+    publish_rate: 0.5
+    remove_dynamic_voxels: true
+    min_voxel_points: 2
+    enable_loop_closure: true
+    loop_min_keyframe_gap: 25
+    loop_min_travel_distance: 15.0
+    loop_cooldown_keyframes: 8
+    loop_search_radius_xy: 10.0
+    loop_submap_half_window: 5
+    loop_sc_max_range: 22.0
+    loop_sc_max_distance: 0.42
+    loop_sc_global_max_distance: 0.20
+    loop_enable_sc_global_recall: false
+    loop_gicp_voxel_leaf: 0.18
+    loop_gicp_max_correspondence_distance: 1.5
+    loop_verify_inlier_distance: 0.45
+    loop_min_inlier_ratio: 0.58
+    loop_max_fitness_rmse: 0.24
+    loop_huber_delta: 2.0
+    pgo_max_iterations: 25

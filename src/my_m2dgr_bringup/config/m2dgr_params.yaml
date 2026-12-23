@@ -8,8 +8,8 @@ gicp_frontend:
     use_sim_time: true
     points_topic: "/velodyne_points"
     imu_topic: "/handsfree/imu"
-    # gicp 保留原前端。ieskf 用点到局部平面残差直接更新 15 维误差状态，需要静止起步。
-    frontend: "gicp"
+    # 默认使用 15 维紧耦合点面 IESKF 前端；无 IMU / planar:=true / 消融对照可切回 frontend:=gicp（需静止起步）
+    frontend: "ieskf"
     lio_iterations: 5
     # 可选：IESKF 更新后用后验速度与零偏重新补偿写入地图的关键帧。
     lio_redeskew_keyframes: false

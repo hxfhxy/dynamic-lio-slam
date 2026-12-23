@@ -17,7 +17,7 @@ from typing import Any
 _JSONC_TOKEN = re.compile(r'"(?:\\.|[^"\\])*"|//[^\n]*|/\*[\s\S]*?\*/')
 
 _CHOICES: dict[str, tuple[str, ...]] = {
-    'dataset': ('', 'm2dgr', 'kitti'),
+    'dataset': ('', 'm2dgr', 'kitti', 'hilti'),
     'frontend': ('', 'gicp', 'ieskf'),
     'rtk_reference': ('xsens_imu', 'gnss_antenna'),
 }
@@ -96,10 +96,10 @@ def load_launch_json(config_path: Path) -> dict[str, Any]:
         'rviz': True,
         'rtk_reference': 'xsens_imu',
         'gt_diagnostic_offset_sec': 0.0,
-        'points_topic': '/velodyne_points',
+        'points_topic': '',
         'imu_topic': '',
-        'lidar_frame': 'velodyne',
-        'imu_frame': 'imu_link',
+        'lidar_frame': '',
+        'imu_frame': '',
     }
     settings.update(data)
     validate_settings(settings, source=str(config_path))
@@ -230,8 +230,8 @@ def resolve_launch_plan(
             'archive_dir': '', 'output_traj': '', 'params_file': '',
             'rate': 1.0, 'start_offset': 0.0, 'rviz': True,
             'rtk_reference': 'xsens_imu', 'gt_diagnostic_offset_sec': 0.0,
-            'points_topic': '/velodyne_points', 'imu_topic': '',
-            'lidar_frame': 'velodyne', 'imu_frame': 'imu_link',
+            'points_topic': '', 'imu_topic': '',
+            'lidar_frame': '', 'imu_frame': '',
         }
 
     # Resolve JSON paths relative to repository root before merging CLI overrides (which resolve to cwd).
@@ -266,7 +266,12 @@ def resolve_launch_plan(
                 merged['gt_file'] = str(candidate_gt.resolve())
 
     if not merged['dataset']:
-        merged['dataset'] = 'kitti' if bag_name.startswith('kitti') else 'm2dgr'
+        if bag_name.startswith('kitti'):
+            merged['dataset'] = 'kitti'
+        elif bag_name.startswith(('hilti', 'exp')):
+            merged['dataset'] = 'hilti'
+        else:
+            merged['dataset'] = 'm2dgr'
 
     session = bag_name
     default_archive = root_dir / 'maps' / session
@@ -295,9 +300,6 @@ def resolve_launch_plan(
         f"start_offset:={merged['start_offset']:g}",
         f"rtk_reference:={merged['rtk_reference']}",
         f"gt_diagnostic_offset_sec:={merged['gt_diagnostic_offset_sec']:g}",
-        f"points_topic:={merged['points_topic']}",
-        f"lidar_frame:={merged['lidar_frame']}",
-        f"imu_frame:={merged['imu_frame']}",
     ]
     if merged['gt_file']:
         launch_args.append(f"gt_file:={merged['gt_file']}")
@@ -309,8 +311,14 @@ def resolve_launch_plan(
         launch_args.append(f"load_path:={merged['load_path']}")
     if merged['params_file']:
         launch_args.append(f"params_file:={merged['params_file']}")
+    if merged['points_topic']:
+        launch_args.append(f"points_topic:={merged['points_topic']}")
     if merged['imu_topic']:
         launch_args.append(f"imu_topic:={merged['imu_topic']}")
+    if merged['lidar_frame']:
+        launch_args.append(f"lidar_frame:={merged['lidar_frame']}")
+    if merged['imu_frame']:
+        launch_args.append(f"imu_frame:={merged['imu_frame']}")
     launch_args.extend(passthrough)
 
     return {

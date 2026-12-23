@@ -8,6 +8,8 @@ gicp_frontend:
     use_sim_time: true
     points_topic: "/velodyne_points"
     imu_topic: "/kitti/imu"
+    # KITTI 同步包无逐点时间且运动起步，默认保留 GICP；如需紧耦合可手动传 frontend:=ieskf
+    frontend: "gicp"
     reliable_replay: true
     use_imu: true
     # OXTS RT3003 为出厂标定战术级惯导且车辆起步即移动，跳过静止零偏采样

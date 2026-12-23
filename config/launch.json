@@ -5,8 +5,8 @@
 // 命令行传入的位置参数或 key:=value 会临时覆盖本文件中的同名配置。
 {
   // ==================== 1. 数据集、数据包与真值 ====================
-  // 数据集预设：""（自动识别：bag 目录名以 kitti 开头用 "kitti"，否则用 "m2dgr"）、
-  // "m2dgr" 或 "kitti"
+  // 数据集预设：""（自动识别：bag 目录名以 kitti 开头用 "kitti"，以 hilti 或 exp 开头用 "hilti"，否则用 "m2dgr"）、
+  // "m2dgr"、"kitti" 或 "hilti"
   "dataset": "",
 
   // ROS 2 bag 目录路径（含 metadata.yaml）；留空 "" 时自动按顺序查找：
@@ -71,13 +71,13 @@
   // 真值时间偏移诊断参数（秒，默认 0.0）
   "gt_diagnostic_offset_sec": 0.0,
 
-  // 输入 3D 激光点云话题
-  "points_topic": "/velodyne_points",
+  // 输入 3D 激光点云话题；留空 "" 自动按数据集选择（m2dgr/kitti: "/velodyne_points"，hilti: "/hesai/pandar"）
+  "points_topic": "",
 
-  // 输入 IMU 话题；留空 "" 自动按数据集选择（m2dgr: "/handsfree/imu"，kitti: "/kitti/imu"）
+  // 输入 IMU 话题；留空 "" 自动按数据集选择（m2dgr: "/handsfree/imu"，kitti: "/kitti/imu"，hilti: "/alphasense/imu"）
   "imu_topic": "",
 
-  // 雷达与 IMU 坐标系名称
-  "lidar_frame": "velodyne",
-  "imu_frame": "imu_link"
+  // 雷达与 IMU 坐标系名称；留空 "" 自动按数据集选择
+  "lidar_frame": "",
+  "imu_frame": ""
 }

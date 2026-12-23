@@ -45,9 +45,12 @@ class LaunchConfigTest(unittest.TestCase):
             (root / 'bags' / 'door_02_ros2' / 'metadata.yaml').write_text('x', encoding='utf-8')
             (root / 'bags' / 'kitti_07_ros2').mkdir(parents=True)
             (root / 'bags' / 'kitti_07_ros2' / 'metadata.yaml').write_text('x', encoding='utf-8')
+            (root / 'bags' / 'exp14_basement_2_ros2').mkdir(parents=True)
+            (root / 'bags' / 'exp14_basement_2_ros2' / 'metadata.yaml').write_text('x', encoding='utf-8')
             (root / 'gt').mkdir()
             (root / 'gt' / 'gate_01.txt').write_text('0 0 0 0 0 0 0 1\n', encoding='utf-8')
             (root / 'gt' / 'door_02.txt').write_text('0 0 0 0 0 0 0 1\n', encoding='utf-8')
+            (root / 'gt' / 'exp14_basement_2.txt').write_text('0 0 0 0 0 0 0 1\n', encoding='utf-8')
 
             cfg = root / 'config' / 'launch.json'
             cfg.write_text(
@@ -89,6 +92,14 @@ class LaunchConfigTest(unittest.TestCase):
             plan4 = resolve_launch_plan(root, cfg, ['bags/door_02_ros2', 'gt_file:='], cwd=root)
             self.assertEqual(plan4['gt_file'], '')
             self.assertFalse(any(a.startswith('gt_file:=') for a in plan4['launch_args']))
+
+            # 5. Positional Hilti bag auto-switches dataset to hilti, matches exp14 GT, and leaves sensor topics/frames to preset
+            plan5 = resolve_launch_plan(root, cfg, ['bags/exp14_basement_2_ros2'], cwd=root)
+            self.assertEqual(plan5['dataset'], 'hilti')
+            self.assertEqual(plan5['gt_file'], str((root / 'gt' / 'exp14_basement_2.txt').resolve()))
+            self.assertFalse(any(a.startswith('points_topic:=') for a in plan5['launch_args']))
+            self.assertFalse(any(a.startswith('lidar_frame:=') for a in plan5['launch_args']))
+            self.assertFalse(any(a.startswith('imu_frame:=') for a in plan5['launch_args']))
 
     def test_invalid_keys_and_types_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:

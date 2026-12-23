@@ -43,6 +43,25 @@ def fit_se3(est: np.ndarray, gt: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     return rot, trans
 
 
+def fit_yaw_se3(est: np.ndarray, gt: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Z-axis yaw + 3D translation mapping est -> gt, anchored at the first matched pair."""
+    mu_e = est.mean(axis=0)
+    mu_g = gt.mean(axis=0)
+    e0 = est[:, :2] - mu_e[:2]
+    g0 = gt[:, :2] - mu_g[:2]
+    c = float(np.sum(g0[:, 0] * e0[:, 0] + g0[:, 1] * e0[:, 1]))
+    s = float(np.sum(g0[:, 1] * e0[:, 0] - g0[:, 0] * e0[:, 1]))
+    theta = math.atan2(s, c)
+    ct, st = math.cos(theta), math.sin(theta)
+    rot = np.array([
+        [ct, -st, 0.0],
+        [st, ct, 0.0],
+        [0.0, 0.0, 1.0],
+    ], dtype=np.float64)
+    trans = gt[0] - rot @ est[0]
+    return rot, trans
+
+
 def ecef_to_enu(positions: np.ndarray) -> np.ndarray:
     """Convert WGS84 ECEF positions to local east, north, up at the first fix."""
     origin = positions[0]
@@ -128,6 +147,7 @@ class M2DGRGroundTruthEvaluator(Node):
         if rtk_reference not in rtk_lidar_offsets:
             raise ValueError('rtk_reference must be xsens_imu or gnss_antenna')
         self.reference_offset = None
+        self.align_gt_yaw_only = False
         self.interpolation_gap = 0.0
 
         self.gt_stamps: list[float] = []
@@ -183,7 +203,10 @@ class M2DGRGroundTruthEvaluator(Node):
                         r0 = quat_to_rot(*gt_quats[0])
                         p0 = self.gt_pos[0]
                         self.gt_local_pos = (r0.T @ (self.gt_pos - p0).T).T
-                    if self.reference_offset is None:
+                    self.align_gt_yaw_only = (
+                        self.reference_offset is None and not np.any(gt_quats)
+                    )
+                    if self.reference_offset is None and not self.align_gt_yaw_only:
                         self._publish_gt_path()
                     self.get_logger().info(
                         f'Loaded M2DGR TUM GT ({len(self.gt_stamps)} poses) from {p}')
@@ -222,6 +245,17 @@ class M2DGRGroundTruthEvaluator(Node):
             if np.linalg.svd(est - est.mean(axis=0), compute_uv=False)[1] < 0.5:
                 return
             rot, trans = fit_se3(est, np.asarray(self.matched_gt))
+            positions = (positions - trans) @ rot
+        elif getattr(self, 'align_gt_yaw_only', False):
+            # Position-only GT without an explicit lever-arm offset (e.g. GEODE tunnels):
+            # align gravity-up yaw to odom once horizontal travel is observable, avoiding
+            # straight-line roll/pitch degeneracy and keeping the start anchored.
+            if len(self.matched_est) < 5:
+                return
+            est = np.asarray(self.matched_est)
+            if float(np.max(np.linalg.norm(est[:, :2] - est[0, :2], axis=1))) < 2.0:
+                return
+            rot, trans = fit_yaw_se3(est, np.asarray(self.matched_gt))
             positions = (positions - trans) @ rot
         msg = NavPath()
         msg.header.frame_id = 'odom'

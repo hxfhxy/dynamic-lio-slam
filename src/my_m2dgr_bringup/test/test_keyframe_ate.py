@@ -7,7 +7,7 @@ import unittest
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
-from m2dgr_gt_eval import M2DGRGroundTruthEvaluator
+from m2dgr_gt_eval import M2DGRGroundTruthEvaluator, fit_yaw_se3
 
 
 class KeyframeATE(unittest.TestCase):
@@ -47,6 +47,66 @@ class KeyframeATE(unittest.TestCase):
         self.assertLess(optimized[1], 1e-10)
         evaluator.localizing = True
         self.assertIsNone(evaluator._paired_keyframe_stats())
+
+    def test_position_only_gt_yaw_aligns_without_roll_and_stays_anchored(self):
+        class DummyClock:
+            def now(self):
+                class DummyTime:
+                    def to_msg(self):
+                        from builtin_interfaces.msg import Time
+                        return Time()
+                return DummyTime()
+
+        class DummyPub:
+            def __init__(self):
+                self.msgs = []
+
+            def publish(self, msg):
+                self.msgs.append(msg)
+
+        evaluator = M2DGRGroundTruthEvaluator.__new__(M2DGRGroundTruthEvaluator)
+        evaluator.reference_offset = None
+        evaluator.align_gt_yaw_only = True
+        evaluator.gt_local_pos = np.array([
+            [0.0, 0.0, 0.0],
+            [-1.0, 10.0, -0.2],
+            [-2.0, 20.0, -0.5],
+            [-3.0, 30.0, -0.8],
+            [-4.0, 40.0, -1.1],
+            [-16.71, 251.62, -5.47],
+        ], dtype=np.float64)
+        evaluator.gt_path_pub = DummyPub()
+        evaluator.get_clock = lambda: DummyClock()
+
+        # Still nearly stationary -> do not publish an arbitrary heading.
+        evaluator.matched_est = [[0.1 * i, 0.0, 0.0] for i in range(6)]
+        evaluator.matched_gt = [[0.0, 0.0, 0.0] for _ in range(6)]
+        evaluator._publish_gt_path()
+        self.assertEqual(len(evaluator.gt_path_pub.msgs), 0)
+
+        # Straight horizontal motion (+X) vs GT heading (+93.8 deg near +Y).
+        gt_sub = evaluator.gt_local_pos[:5]
+        # True tunnel azimuth ~95.7 deg in this synthetic sample.
+        yaw = np.arctan2(40.0, -4.0)
+        ct, st = np.cos(-yaw), np.sin(-yaw)
+        rz_inv = np.array([[ct, -st, 0.0], [st, ct, 0.0], [0.0, 0.0, 1.0]])
+        evaluator.matched_est = (gt_sub @ rz_inv.T).tolist()
+        evaluator.matched_gt = gt_sub.tolist()
+        evaluator._publish_gt_path()
+        self.assertEqual(len(evaluator.gt_path_pub.msgs), 1)
+        poses = evaluator.gt_path_pub.msgs[-1].poses
+        pts = np.array([[p.pose.position.x, p.pose.position.y, p.pose.position.z] for p in poses])
+        np.testing.assert_allclose(pts[0], [0.0, 0.0, 0.0], atol=1e-9)
+        self.assertGreater(pts[-1, 0], 250.0)
+        self.assertLess(abs(pts[-1, 1]), 10.0)
+        np.testing.assert_allclose(pts[:, 2], evaluator.gt_local_pos[:, 2], atol=1e-9)
+
+        # Overshoot straight beyond the far end -> start remains anchored at origin.
+        evaluator.matched_est.append([400.0, 0.0, 0.0])
+        evaluator.matched_gt.append([0.0, 0.0, 0.0])
+        rot, trans = fit_yaw_se3(np.asarray(evaluator.matched_est), np.asarray(evaluator.matched_gt))
+        aligned = (evaluator.gt_local_pos - trans) @ rot
+        np.testing.assert_allclose(aligned[0], [0.0, 0.0, 0.0], atol=1e-9)
 
 
 if __name__ == '__main__':

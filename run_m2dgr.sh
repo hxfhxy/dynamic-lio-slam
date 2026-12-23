@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
-# 一键启动 M2DGR / KITTI 实车 3D LiDAR-IMU SLAM + 源头动静分离 + 3D 建图 + TUM 精度评测
+# 一键启动实车 3D IESKF LiDAR-IMU SLAM + 源头动静分离 + 3D 建图 + TUM 精度评测
 # 默认读取仓库根目录的 config/launch.json；命令行位置参数与 key:=value 可单次覆盖配置。
 # 用法：
-#   ./run_m2dgr.sh                                          # 按 config/launch.json 启动
-#   ./run_m2dgr.sh --dry-run                                # 仅打印解析后的启动参数，不实际运行
-#   ./run_m2dgr.sh --config config/custom.json              # 指定其他 JSON 启动配置
-#   ./run_m2dgr.sh bags/gate_01_ros2                        # 临时覆盖 bag 路径
-#   ./run_m2dgr.sh bags/gate_01_ros2 gt/gate_01.txt         # 临时覆盖 bag 与真值
-#   ./run_m2dgr.sh bags/hall_01_ros2 gt/hall_01.txt planar:=true rate:=1.5
-#   ./run_m2dgr.sh bags/gate_01_ros2 load_path:=maps/gate_01_ros2 frontend:=ieskf
+#   ./run_m2dgr.sh                                                # 按 config/launch.json 启动
+#   ./run_m2dgr.sh --dry-run                                      # 仅打印解析后的启动参数，不实际运行
+#   ./run_m2dgr.sh --config config/custom.json                    # 指定其他 JSON 启动配置
+#   ./run_m2dgr.sh bags/gate_01_ros2                              # 临时覆盖 bag 路径
+#   ./run_m2dgr.sh bags/exp14_basement_2_ros2 rviz:=false         # Hilti 退化场景无头评测
+#   ./run_m2dgr.sh bags/shield_tunnel3_gamma_ros2 rviz:=false     # GEODE 盾构隧道场景评测
+#   ./run_m2dgr.sh bags/gate_01_ros2 load_path:=maps/gate_01_ros2 # 历史地图只读重定位
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -58,7 +58,7 @@ eval "${PARSED_ENV}"
 if [[ "${DRY_RUN}" -eq 1 ]]; then
   echo "[M2DGR] Config    : ${RESOLVED_CONFIG}"
   echo "[M2DGR] Dataset   : ${DATASET_NAME}"
-  echo "[M2DGR] Frontend  : ${FRONTEND_LABEL}"
+  echo "[M2DGR] Frontend  : IESKF (15-DoF LIO)"
   echo "[M2DGR] Bag       : ${BAG_PATH}"
   echo "[M2DGR] TUM GT    : ${GT_PATH:-<未指定>}"
   echo "[M2DGR] Load Path : ${LOAD_PATH:-<建图模式>}"
@@ -101,7 +101,7 @@ if [[ -n "${GT_PATH}" && ! -r "${GT_PATH}" ]]; then
 fi
 
 echo "[M2DGR] Config    : ${RESOLVED_CONFIG}"
-echo "[M2DGR] Dataset   : ${DATASET_NAME} | Frontend: ${FRONTEND_LABEL}"
+echo "[M2DGR] Dataset   : ${DATASET_NAME} | Frontend: IESKF"
 echo "[M2DGR] Bag       : ${BAG_PATH}"
 echo "[M2DGR] TUM GT    : ${GT_PATH:-<未指定>}"
 echo "[M2DGR] Load Path : ${LOAD_PATH:-<建图模式>}"

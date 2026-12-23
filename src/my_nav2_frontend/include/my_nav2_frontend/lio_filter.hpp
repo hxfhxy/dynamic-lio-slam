@@ -94,6 +94,7 @@ public:
   std::optional<Pose> relativeLidarPose(int64_t point_ns) const;
   BodyEstimate bodyEstimate(const Pose & world_to_odom, const Pose & imu_body) const;
   const InertialState & state() const {return accepted_;}
+  const Vec3 & gravity() const {return gravity_;}
   const PlaneSystem & lastPlanes() const {return last_planes_;}
   bool initialized() const {return initialized_;}
 

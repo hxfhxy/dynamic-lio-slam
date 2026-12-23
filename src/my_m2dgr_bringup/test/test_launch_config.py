@@ -24,7 +24,7 @@ class LaunchConfigTest(unittest.TestCase):
         self.assertTrue(cfg_path.is_file(), f'Missing {cfg_path}')
         settings = load_launch_json(cfg_path)
         self.assertEqual(settings['dataset'], '')
-        self.assertTrue(settings['use_imu'])
+        self.assertTrue(settings['dynamic_filter'])
         self.assertTrue(settings['loop_closure'])
         self.assertEqual(settings['rate'], 1.0)
 
@@ -43,14 +43,15 @@ class LaunchConfigTest(unittest.TestCase):
             (root / 'bags' / 'gate_01_ros2' / 'metadata.yaml').write_text('x', encoding='utf-8')
             (root / 'bags' / 'door_02_ros2').mkdir(parents=True)
             (root / 'bags' / 'door_02_ros2' / 'metadata.yaml').write_text('x', encoding='utf-8')
-            (root / 'bags' / 'kitti_07_ros2').mkdir(parents=True)
-            (root / 'bags' / 'kitti_07_ros2' / 'metadata.yaml').write_text('x', encoding='utf-8')
             (root / 'bags' / 'exp14_basement_2_ros2').mkdir(parents=True)
             (root / 'bags' / 'exp14_basement_2_ros2' / 'metadata.yaml').write_text('x', encoding='utf-8')
+            (root / 'bags' / 'shield_tunnel3_gamma_ros2').mkdir(parents=True)
+            (root / 'bags' / 'shield_tunnel3_gamma_ros2' / 'metadata.yaml').write_text('x', encoding='utf-8')
             (root / 'gt').mkdir()
             (root / 'gt' / 'gate_01.txt').write_text('0 0 0 0 0 0 0 1\n', encoding='utf-8')
             (root / 'gt' / 'door_02.txt').write_text('0 0 0 0 0 0 0 1\n', encoding='utf-8')
             (root / 'gt' / 'exp14_basement_2.txt').write_text('0 0 0 0 0 0 0 1\n', encoding='utf-8')
+            (root / 'gt' / 'shield_tunnel3_gamma.txt').write_text('0 0 0 0 0 0 0 1\n', encoding='utf-8')
 
             cfg = root / 'config' / 'launch.json'
             cfg.write_text(
@@ -58,7 +59,6 @@ class LaunchConfigTest(unittest.TestCase):
                 '{\n'
                 '  "bag": "bags/gate_01_ros2",\n'
                 '  "gt_file": "gt/gate_01.txt",\n'
-                '  "frontend": "ieskf",\n'
                 '  "rviz": false,\n'
                 '  "rate": 1.5\n'
                 '}\n',
@@ -70,55 +70,50 @@ class LaunchConfigTest(unittest.TestCase):
             self.assertEqual(plan['bag'], str((root / 'bags' / 'gate_01_ros2').resolve()))
             self.assertEqual(plan['gt_file'], str((root / 'gt' / 'gate_01.txt').resolve()))
             self.assertEqual(plan['dataset'], 'm2dgr')
-            self.assertEqual(plan['frontend'], 'ieskf')
             self.assertIn('rviz:=false', plan['launch_args'])
             self.assertIn('rate:=1.5', plan['launch_args'])
 
             # 2. Positional bag override should NOT leak gate_01.txt GT from JSON; auto-matches door_02.txt
             plan2 = resolve_launch_plan(
-                root, cfg, ['bags/door_02_ros2', 'frontend:=gicp', 'rviz:=true'], cwd=root)
+                root, cfg, ['bags/door_02_ros2', 'deskew:=false', 'rviz:=true'], cwd=root)
             self.assertEqual(plan2['bag'], str((root / 'bags' / 'door_02_ros2').resolve()))
             self.assertEqual(plan2['gt_file'], str((root / 'gt' / 'door_02.txt').resolve()))
-            self.assertEqual(plan2['frontend'], 'gicp')
+            self.assertIn('deskew:=false', plan2['launch_args'])
             self.assertIn('rviz:=true', plan2['launch_args'])
 
-            # 3. Positional KITTI bag auto-switches dataset to kitti even if JSON had m2dgr
-            plan3 = resolve_launch_plan(root, cfg, ['bags/kitti_07_ros2', 'deskew:=false'], cwd=root)
-            self.assertEqual(plan3['dataset'], 'kitti')
+            # 3. Explicit empty gt_file:= disables auto GT matching
+            plan3 = resolve_launch_plan(root, cfg, ['bags/door_02_ros2', 'gt_file:='], cwd=root)
             self.assertEqual(plan3['gt_file'], '')
-            self.assertIn('deskew:=false', plan3['launch_args'])
+            self.assertFalse(any(a.startswith('gt_file:=') for a in plan3['launch_args']))
 
-            # 4. Explicit empty gt_file:= disables auto GT matching
-            plan4 = resolve_launch_plan(root, cfg, ['bags/door_02_ros2', 'gt_file:='], cwd=root)
-            self.assertEqual(plan4['gt_file'], '')
-            self.assertFalse(any(a.startswith('gt_file:=') for a in plan4['launch_args']))
+            # 4. Positional Hilti bag auto-switches dataset to hilti, matches exp14 GT, and leaves sensor topics/frames to preset
+            plan4 = resolve_launch_plan(root, cfg, ['bags/exp14_basement_2_ros2'], cwd=root)
+            self.assertEqual(plan4['dataset'], 'hilti')
+            self.assertEqual(plan4['gt_file'], str((root / 'gt' / 'exp14_basement_2.txt').resolve()))
+            self.assertFalse(any(a.startswith('points_topic:=') for a in plan4['launch_args']))
+            self.assertFalse(any(a.startswith('lidar_frame:=') for a in plan4['launch_args']))
+            self.assertFalse(any(a.startswith('imu_frame:=') for a in plan4['launch_args']))
 
-            # 5. Positional Hilti bag auto-switches dataset to hilti, matches exp14 GT, and leaves sensor topics/frames to preset
-            plan5 = resolve_launch_plan(root, cfg, ['bags/exp14_basement_2_ros2'], cwd=root)
-            self.assertEqual(plan5['dataset'], 'hilti')
-            self.assertEqual(plan5['gt_file'], str((root / 'gt' / 'exp14_basement_2.txt').resolve()))
-            self.assertFalse(any(a.startswith('points_topic:=') for a in plan5['launch_args']))
-            self.assertFalse(any(a.startswith('lidar_frame:=') for a in plan5['launch_args']))
-            self.assertFalse(any(a.startswith('imu_frame:=') for a in plan5['launch_args']))
+            # 5. Positional GEODE gamma bag auto-switches dataset to geode_gamma and matches GT
+            plan5 = resolve_launch_plan(root, cfg, ['bags/shield_tunnel3_gamma_ros2'], cwd=root)
+            self.assertEqual(plan5['dataset'], 'geode_gamma')
+            self.assertEqual(plan5['gt_file'], str((root / 'gt' / 'shield_tunnel3_gamma.txt').resolve()))
 
     def test_invalid_keys_and_types_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:
             cfg = Path(tmp) / 'bad.json'
-            cfg.write_text('{"unknown_key": 1}', encoding='utf-8')
-            with self.assertRaises(ValueError):
-                load_launch_json(cfg)
-
-            cfg.write_text('{"rate": -1.0}', encoding='utf-8')
-            with self.assertRaises(ValueError):
-                load_launch_json(cfg)
-
-            cfg.write_text('{"frontend": "fast_lio"}', encoding='utf-8')
-            with self.assertRaises(ValueError):
-                load_launch_json(cfg)
-
-            cfg.write_text('{"use_imu": "yes"}', encoding='utf-8')
-            with self.assertRaises(ValueError):
-                load_launch_json(cfg)
+            for bad_json in (
+                '{"unknown_key": 1}',
+                '{"rate": -1.0}',
+                '{"frontend": "gicp"}',
+                '{"use_imu": true}',
+                '{"planar": false}',
+                '{"dataset": "kitti"}',
+                '{"dynamic_filter": "yes"}',
+            ):
+                cfg.write_text(bad_json, encoding='utf-8')
+                with self.assertRaises(ValueError, msg=bad_json):
+                    load_launch_json(cfg)
 
 
 if __name__ == '__main__':

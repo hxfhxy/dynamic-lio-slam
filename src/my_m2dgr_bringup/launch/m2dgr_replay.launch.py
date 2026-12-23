@@ -1,4 +1,4 @@
-"""Standalone launch file for replaying M2DGR real-vehicle bags with GICP + IMU + Dynamic Filter + 3D Mapper."""
+"""Standalone launch file for replaying real-vehicle bags with IESKF LIO + Dynamic Filter + 3D Mapper."""
 
 import math
 from pathlib import Path
@@ -35,21 +35,6 @@ _DATASET_PRESETS = {
         ],
         'base_to_lidar_xyz': [0.27255, -0.00053, 0.72 + 0.17954],
     },
-    'kitti': {
-        'params_file': 'kitti_params.yaml',
-        'points_topic': '/velodyne_points',
-        'imu_topic': '/kitti/imu',
-        'lidar_frame': 'velodyne',
-        'imu_frame': 'imu_link',
-        'deskew': False,
-        # KITTI 2011_09_30 官方外参（calib_imu_to_velo.txt 的逆变换），velodyne 离地 ~1.73 m
-        'base_to_imu_args': ['--x', '0.0', '--y', '0.0', '--z', '0.93', '--roll', '0.0', '--pitch', '0.0', '--yaw', '0.0'],
-        'imu_to_lidar_args': [
-            '--x', '0.810544', '--y', '-0.307054', '--z', '0.802724',
-            '--roll', '-0.014824', '--pitch', '0.002036', '--yaw', '0.000755',
-        ],
-        'base_to_lidar_xyz': [0.810544, -0.307054, 0.93 + 0.802724],
-    },
     'hilti': {
         'params_file': 'hilti_params.yaml',
         'points_topic': '/hesai/pandar',
@@ -68,6 +53,21 @@ _DATASET_PRESETS = {
         ],
         'base_to_lidar_xyz': [0.00855, 0.001, -0.055],
     },
+    'geode_gamma': {
+        'params_file': 'geode_gamma_params.yaml',
+        'points_topic': '/livox/lidar',
+        'imu_topic': '/imu/data',
+        'lidar_frame': 'livox_frame',
+        'imu_frame': 'imu_link',
+        'deskew': True,
+        # GEODE Device Gamma（Livox AVIA + Xsens MTi-30，gamma_config.yaml 官方标定外参）
+        'base_to_imu_args': ['--x', '0.0', '--y', '0.0', '--z', '0.0', '--roll', '0.0', '--pitch', '0.0', '--yaw', '0.0'],
+        'imu_to_lidar_args': [
+            '--x', '0.049258', '--y', '-0.012500', '--z', '0.026946',
+            '--qx', '-0.0127157', '--qy', '0.0010479', '--qz', '-0.0137474', '--qw', '0.9998241',
+        ],
+        'base_to_lidar_xyz': [0.049258, -0.012500, 0.026946],
+    },
 }
 
 
@@ -77,9 +77,6 @@ def _launch_setup(context):
     if dataset not in _DATASET_PRESETS:
         raise ValueError(f'dataset must be one of {tuple(_DATASET_PRESETS)}, got {dataset!r}')
     preset = _DATASET_PRESETS[dataset]
-    frontend = LaunchConfiguration('frontend').perform(context).strip().lower()
-    if frontend not in ('', 'gicp', 'ieskf'):
-        raise ValueError('frontend must be gicp or ieskf')
     config_dir = Path(LaunchConfiguration('config_dir').perform(context) or share / 'config')
     default_params = config_dir / preset['params_file']
     params_override = LaunchConfiguration('params_file').perform(context).strip()
@@ -87,23 +84,11 @@ def _launch_setup(context):
     bag_path = LaunchConfiguration('bag').perform(context).strip()
     frontend_params = [params_file]
     mapper_params = [params_file]
-    planar = _as_bool(LaunchConfiguration('planar').perform(context))
-    use_imu = _as_bool(LaunchConfiguration('use_imu').perform(context))
     yaml_cfg = yaml.safe_load(Path(params_file).read_text()) or {}
-    yaml_frontend = yaml_cfg.get('gicp_frontend', {}).get('ros__parameters', {}).get('frontend', 'gicp')
-    if not frontend and yaml_frontend == 'ieskf' and (not use_imu or planar):
-        frontend = 'gicp'
-        print(
-            f'[m2dgr_replay] Auto-switched frontend from ieskf to gicp '
-            f'(use_imu={use_imu}, planar={planar})',
-            flush=True,
-        )
-    selected_frontend = frontend or yaml_frontend
     if not params_override and dataset == 'm2dgr' and Path(bag_path).name == 'gate_01_ros2':
-        if selected_frontend == 'ieskf':
-            gate_preset = str(config_dir / 'gate_01_ieskf.yaml')
-            frontend_params.append(gate_preset)
-            mapper_params.append(gate_preset)
+        gate_preset = str(config_dir / 'gate_01_ieskf.yaml')
+        frontend_params.append(gate_preset)
+        mapper_params.append(gate_preset)
     gt_file = LaunchConfiguration('gt_file').perform(context).strip()
     output_traj = LaunchConfiguration('output_traj').perform(context).strip()
     archive_dir = LaunchConfiguration('archive_dir').perform(context).strip()
@@ -154,17 +139,14 @@ def _launch_setup(context):
         ),
         Node(
             package='my_nav2_frontend',
-            executable='gicp_frontend',
-            name='gicp_frontend',
+            executable='lio_frontend',
+            name='lio_frontend',
             parameters=frontend_params + [
                 {
                     'use_sim_time': True,
                     'points_topic': points_topic,
                     'imu_topic': imu_topic,
-                    **({'frontend': frontend} if frontend else {}),
-                    'use_imu': use_imu,
                     'deskew_points': deskew,
-                    'planar_motion_constraint': planar,
                 },
             ],
             output='screen',
@@ -274,8 +256,7 @@ def _launch_setup(context):
 
 def generate_launch_description():
     return LaunchDescription([
-        DeclareLaunchArgument('dataset', default_value='m2dgr', description='Dataset preset: m2dgr, kitti, or hilti'),
-        DeclareLaunchArgument('frontend', default_value='', description='gicp or ieskf, default from YAML'),
+        DeclareLaunchArgument('dataset', default_value='m2dgr', description='Dataset preset: m2dgr, hilti, or geode_gamma'),
         DeclareLaunchArgument('bag', default_value='', description='Path to ROS 2 bag directory to replay'),
         DeclareLaunchArgument('gt_file', default_value='', description='Optional TUM ground-truth .txt file'),
         DeclareLaunchArgument('rtk_reference', default_value='xsens_imu',
@@ -291,9 +272,7 @@ def generate_launch_description():
         DeclareLaunchArgument('params_file', default_value='',
                               description='Explicit YAML params file; bypasses automatic gate_01 IESKF preset'),
         DeclareLaunchArgument('rate', default_value='1.0', description='Bag playback rate multiplier'),
-        DeclareLaunchArgument('planar', default_value='false', description='Enforce SE(2) planar motion (true for flat indoor halls)'),
-        DeclareLaunchArgument('use_imu', default_value='true', description='Enable IMU rotation prediction'),
-        DeclareLaunchArgument('deskew', default_value='', description='Enable per-point IMU motion deskewing (default: true for m2dgr, false for kitti)'),
+        DeclareLaunchArgument('deskew', default_value='', description='Enable per-point IMU motion deskewing (default: true)'),
         DeclareLaunchArgument('dynamic_filter', default_value='true', description='Enable source-level StaticDynamicFilter'),
         DeclareLaunchArgument('loop_closure', default_value='true', description='Enable 3D loop closure + 6-DoF PGO + global map rebuild'),
         DeclareLaunchArgument('rviz', default_value='true', description='Launch RViz2 3D mapping view'),

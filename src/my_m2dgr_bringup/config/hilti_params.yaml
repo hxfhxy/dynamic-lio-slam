@@ -4,13 +4,12 @@
 #   base_footprint -> imu_sensor_frame: rotation = q(imu<-lidar)^-1（使 base_footprint +Z 朝上对齐世界垂直方向），
 #   translation = [0, 0, 0]（使 base_footprint 原点与官方 IMU 真值原点精确重合）
 
-gicp_frontend:
+lio_frontend:
   ros__parameters:
     use_sim_time: true
     points_topic: "/hesai/pandar"
     imu_topic: "/alphasense/imu"
-    # 默认使用紧耦合 IESKF 抵抗地下室/楼梯退化；消融对比可传 frontend:=gicp
-    frontend: "ieskf"
+    # 15 维紧耦合点面 IESKF 抵抗地下室/楼梯退化
     lio_iterations: 5
     lio_redeskew_keyframes: false
     lio_min_planes: 40
@@ -26,22 +25,17 @@ gicp_frontend:
     lio_gyro_walk: 0.0001
     lio_accel_walk: 0.004
     reliable_replay: true
-    use_imu: true
     # 400 Hz Bosch BMI085 静止起步约 5s（~1997 样本），采样 400 帧（1.0s）完成陀螺仪零偏与重力对齐
-    imu_bias_samples: 400
     lio_initialization_mode: "stationary"
     lio_init_samples: 400
     deskew_points: true
     # 转换后的 /hesai/pandar time 字段为相对 header.stamp 的秒数（0.0 ~ 0.102 s）
     point_time_unit: "s"
     imu_time_offset_sec: 0.0
-    alignment_mode: "scan_to_submap"
     publish_navigation_odom: true
     publish_mapping_keyframes: true
     odom_frame: "odom"
     base_frame: "base_footprint"
-    # 地下车库/楼梯间包含上下层爬坡（~3.8m 高差），必须放开完整 6-DoF
-    planar_motion_constraint: false
     # 手持设备操作员躯干与手臂集中在传感器后方（+Y_lidar）0.2~0.6m，保留前方/右侧近墙点云
     self_filter_min: [-0.50, -0.30, -0.55]
     self_filter_max: [0.45, 0.62, 0.30]
@@ -50,8 +44,6 @@ gicp_frontend:
     max_registration_range: 35.0
     max_mapping_range: 22.0
     voxel_leaf: 0.15
-    max_correspondence_distance: 1.5
-    max_iterations: 40
     num_threads: 4
     keyframe_translation: 0.25
     keyframe_rotation: 0.20

@@ -3,7 +3,7 @@
 <package format="3">
   <name>my_nav2_frontend</name>
   <version>0.1.0</version>
-  <description>GICP lidar odometry with optional keyframes and bounded local submaps.</description>
+  <description>Tightly-coupled 15-DoF point-to-plane IESKF LiDAR-inertial odometry with bounded local submaps.</description>
   <maintainer email="hzy@todo.todo">zy</maintainer>
   <license>Apache-2.0</license>
 

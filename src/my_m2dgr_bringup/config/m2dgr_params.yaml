@@ -3,13 +3,14 @@
 #   T_imu_lidar: translation = [0.27255, -0.00053, 0.17954] m, rotation = Identity
 #   base_footprint -> imu_link: z = 0.72 m（使 velodyne 离地 ~0.90 m，base_footprint.z = 0 对齐实测地面）
 
-gicp_frontend:
+lio_frontend:
   ros__parameters:
     use_sim_time: true
     points_topic: "/velodyne_points"
     imu_topic: "/handsfree/imu"
-    # 默认使用 15 维紧耦合点面 IESKF 前端；无 IMU / planar:=true / 消融对照可切回 frontend:=gicp（需静止起步）
-    frontend: "ieskf"
+    # 15 维紧耦合点面 IESKF 前端参数
+    lio_initialization_mode: "stationary"
+    lio_init_samples: 150
     lio_iterations: 5
     # 可选：IESKF 更新后用后验速度与零偏重新补偿写入地图的关键帧。
     lio_redeskew_keyframes: false
@@ -28,32 +29,25 @@ gicp_frontend:
     lio_accel_walk: 0.003
     # 本工程转换的 ROS 2 bag 使用可靠发布，回放时避免大点云分片丢失。
     reliable_replay: true
-    use_imu: true
-    imu_bias_samples: 150
     deskew_points: true
     # VLP-32C time 字段是相对 PointCloud2 header 的有符号秒数。
     point_time_unit: "s"
     # 统一到雷达时钟：IMU 使用 header.stamp + 此偏移。默认零，需独立标定后修改。
     imu_time_offset_sec: 0.0
-    alignment_mode: "scan_to_submap"
     publish_navigation_odom: true
     publish_mapping_keyframes: true
     odom_frame: "odom"
     base_frame: "base_footprint"
-    # 室外园区含轻微坡度与减速带默认放开 6-DoF；室内纯平地（hall_xx/room_xx）可在启动时传 planar:=true
-    planar_motion_constraint: false
     # M2DGR 实车底盘 + 前方支架 + 后立柱完整自遮挡包络（base_footprint 系，覆盖全部永久自车回波）
     self_filter_min: [-0.50, -0.55, -0.10]
     self_filter_max: [0.82, 0.55, 1.35]
-    # 保留地面点参与 6-DoF GICP 配准，利用平面协方差约束 z/roll/pitch，消除进门/竖墙处 Z 轴退化与上下重影
+    # 保留地面点参与 6-DoF 点面配准，利用地面平面约束 z/roll/pitch，消除进门/竖墙处 Z 轴退化与上下重影
     min_registration_height: -0.25
     max_registration_range: 55.0
     # 建图仅保留 28 m 内清晰近中距点云，过滤远距稀疏树冠与杂点（配准仍保留 55 m 视野）
     max_mapping_range: 28.0
     # 适配 32 线大尺度园区场景的体素与子地图参数
     voxel_leaf: 0.25
-    max_correspondence_distance: 2.0
-    max_iterations: 40
     num_threads: 4
     keyframe_translation: 0.35
     keyframe_rotation: 0.25

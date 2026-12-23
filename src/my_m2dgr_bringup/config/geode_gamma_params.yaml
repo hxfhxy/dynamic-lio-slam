@@ -1,0 +1,146 @@
+# GEODE Device Gamma 参数配置（Livox AVIA 固态雷达 + 100 Hz Xsens MTi-30 IMU）
+# 官方标定外参（gamma_config.yaml）：
+#   T_IMU_LiDAR: translation = [0.049258, -0.012500, 0.026946] m,
+#                quaternion [x,y,z,w] = [-0.0127157, 0.0010479, -0.0137474, 0.9998241]
+#   base_footprint -> imu_link: Identity（IMU +Z 朝上，base_footprint 与 IMU 原点重合）
+
+lio_frontend:
+  ros__parameters:
+    use_sim_time: true
+    points_topic: "/livox/lidar"
+    imu_topic: "/imu/data"
+    # 15 维紧耦合点面 IESKF 前端参数
+    lio_iterations: 5
+    lio_redeskew_keyframes: false
+    lio_min_planes: 40
+    # 盾构隧道管片接缝、电缆支架与螺栓孔需要较细体素与较紧平面门限才能保留纵向几何特征
+    lio_neighbor_radius: 0.8
+    lio_max_residual: 0.15
+    lio_plane_sigma: 0.05
+    lio_plane_min_tangent_variance: 0.0025
+    lio_plane_max_eigen_ratio: 0.10
+    lio_plane_max_normal_variance: 0.0036
+    lio_plane_max_leverage: 4.0
+    # 适配 Xsens MTi-30 100 Hz 工业级 IMU（gamma_config.yaml 标定噪声基础上留足振动余量）
+    lio_gyro_noise: 0.006
+    lio_accel_noise: 0.08
+    lio_gyro_walk: 0.00015
+    lio_accel_walk: 0.001
+    reliable_replay: true
+    # 开头静止约 6s（600 样本），取 200 样本（2.0s）完成静止初始化与重力对齐
+    lio_initialization_mode: "stationary"
+    lio_init_samples: 200
+    deskew_points: true
+    # 转换后的 /livox/lidar time 字段为相对帧尾 header.stamp 的有符号秒数（-0.10 ~ 0.0 s）
+    point_time_unit: "s"
+    imu_time_offset_sec: 0.0
+    publish_navigation_odom: true
+    publish_mapping_keyframes: true
+    odom_frame: "odom"
+    base_frame: "base_footprint"
+    self_filter_min: [-0.25, -0.25, -0.25]
+    self_filter_max: [0.25, 0.25, 0.25]
+    min_registration_height: -3.0
+    max_registration_range: 60.0
+    max_mapping_range: 35.0
+    voxel_leaf: 0.15
+    num_threads: 4
+    keyframe_translation: 0.50
+    keyframe_rotation: 0.25
+    keyframe_max_count: 250
+    submap_max_keyframes: 30
+    submap_radius: 35.0
+    submap_voxel_leaf: 0.15
+    mapping_keyframe_voxel_leaf: 0.10
+    mapping_keyframe_qos_depth: 300
+    max_jump_linear_speed: 6.0
+    max_jump_angular_speed: 3.5
+    max_jump_linear_margin: 0.30
+    max_jump_angular_margin: 0.25
+    max_jump_translation: 1.50
+    max_jump_rotation: 0.85
+    max_jump_dt: 0.60
+    max_jump_z_speed: 1.5
+    max_jump_z_margin: 0.15
+    max_jump_z: 0.35
+
+dynamic_point_filter:
+  ros__parameters:
+    use_sim_time: true
+    odom_frame: "odom"
+    base_frame: "base_footprint"
+    points_topic: "/livox/lidar"
+    scan_topic: "/scan"
+    static_points_topic: "/static_points"
+    dynamic_points_topic: "/dynamic_points"
+    static_scan_topic: "/static_scan"
+    dynamic_clusters_topic: "/dynamic_clusters"
+    dynamic_markers_topic: "/dynamic_markers"
+    voxel_xy: 0.20
+    voxel_z: 0.25
+    cluster_cell_xy: 0.20
+    min_cluster_z: 0.20
+    max_cluster_z: 2.40
+    dynamic_mask_min_z: -1.50
+    min_range: 1.20
+    max_range: 12.0
+    free_ray_max_range: 18.0
+    free_ray_clearance: 0.45
+    ray_stride: 2
+    min_free_count: 5
+    min_cluster_points: 12
+    max_cluster_diameter: 1.50
+    min_seed_fraction: 0.50
+    track_match_distance: 0.60
+    track_confirm_speed: 0.25
+    track_confirm_displacement: 0.50
+    track_confirm_frames: 3
+    track_hold_time: 2.0
+    track_lost_timeout: 0.60
+    cluster_padding: 0.15
+    map_window_radius: 18.0
+    reliable_replay: true
+    tf_wait_timeout: 0.06
+    filter_self_box: true
+    self_filter_min: [-0.25, -0.25, -0.25]
+    self_filter_max: [0.25, 0.25, 0.25]
+
+cloud_mapper:
+  ros__parameters:
+    use_sim_time: true
+    map_frame: "map"
+    odom_frame: "odom"
+    load_path: ""
+    localization_candidates: 3
+    localization_half_window: 2
+    localization_sc_distance: 0.22
+    localization_min_overlap: 0.72
+    localization_max_rmse: 0.26
+    localization_confirmations: 2
+    localization_max_misses: 3
+    localization_timeout_sec: 2.0
+    localization_max_update_m: 0.8
+    localization_max_update_rad: 0.2
+    map_voxel_leaf: 0.10
+    max_voxels: 5000000
+    publish_rate: 0.5
+    # Livox AVIA 为窄视场非重复固态扫描，与 360° 水平环深度图假设不匹配，静态隧道关闭体素清障
+    remove_dynamic_voxels: false
+    min_voxel_points: 2
+    enable_loop_closure: true
+    loop_min_keyframe_gap: 40
+    loop_min_travel_distance: 60.0
+    loop_cooldown_keyframes: 10
+    loop_search_radius_xy: 15.0
+    loop_submap_half_window: 6
+    loop_sc_max_range: 45.0
+    loop_sc_max_distance: 0.45
+    loop_sc_global_max_distance: 0.20
+    loop_enable_sc_global_recall: false
+    loop_gicp_voxel_leaf: 0.25
+    loop_gicp_max_correspondence_distance: 2.0
+    loop_verify_inlier_distance: 0.60
+    loop_min_inlier_ratio: 0.58
+    loop_max_fitness_rmse: 0.28
+    loop_huber_delta: 2.0
+    pgo_max_iterations: 25

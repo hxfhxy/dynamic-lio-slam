@@ -17,11 +17,10 @@ from typing import Any
 _JSONC_TOKEN = re.compile(r'"(?:\\.|[^"\\])*"|//[^\n]*|/\*[\s\S]*?\*/')
 
 _CHOICES: dict[str, tuple[str, ...]] = {
-    'dataset': ('', 'm2dgr', 'kitti', 'hilti'),
-    'frontend': ('', 'gicp', 'ieskf'),
+    'dataset': ('', 'm2dgr', 'hilti', 'geode_gamma'),
     'rtk_reference': ('xsens_imu', 'gnss_antenna'),
 }
-_BOOLEANS = ('use_imu', 'planar', 'dynamic_filter', 'loop_closure', 'rviz')
+_BOOLEANS = ('dynamic_filter', 'loop_closure', 'rviz')
 _OPT_BOOLEANS = ('deskew',)
 _PATHS = ('bag', 'gt_file', 'load_path', 'archive_dir', 'output_traj', 'params_file')
 _STRINGS = ('points_topic', 'imu_topic', 'lidar_frame', 'imu_frame')
@@ -81,10 +80,7 @@ def load_launch_json(config_path: Path) -> dict[str, Any]:
         'dataset': '',
         'bag': '',
         'gt_file': '',
-        'frontend': '',
-        'use_imu': True,
         'deskew': '',
-        'planar': False,
         'dynamic_filter': True,
         'loop_closure': True,
         'load_path': '',
@@ -224,8 +220,7 @@ def resolve_launch_plan(
         raise ValueError(f'Launch config not found: {config_path}')
     else:
         settings = {
-            'dataset': '', 'bag': '', 'gt_file': '', 'frontend': '',
-            'use_imu': True, 'deskew': '', 'planar': False,
+            'dataset': '', 'bag': '', 'gt_file': '', 'deskew': '',
             'dynamic_filter': True, 'loop_closure': True, 'load_path': '',
             'archive_dir': '', 'output_traj': '', 'params_file': '',
             'rate': 1.0, 'start_offset': 0.0, 'rviz': True,
@@ -266,10 +261,11 @@ def resolve_launch_plan(
                 merged['gt_file'] = str(candidate_gt.resolve())
 
     if not merged['dataset']:
-        if bag_name.startswith('kitti'):
-            merged['dataset'] = 'kitti'
-        elif bag_name.startswith(('hilti', 'exp')):
+        low_bag = bag_name.lower()
+        if low_bag.startswith(('hilti', 'exp')):
             merged['dataset'] = 'hilti'
+        elif 'gamma' in low_bag or low_bag.startswith(('geode', 'shield_tunnel', 'tunneling_tunnel')):
+            merged['dataset'] = 'geode_gamma'
         else:
             merged['dataset'] = 'm2dgr'
 
@@ -291,8 +287,6 @@ def resolve_launch_plan(
         f"config_dir:={(root_dir / 'src' / 'my_m2dgr_bringup' / 'config').resolve()}",
         f"output_traj:={output_traj}",
         f"archive_dir:={archive_dir}",
-        f"use_imu:={_as_bool_str(merged['use_imu'])}",
-        f"planar:={_as_bool_str(merged['planar'])}",
         f"dynamic_filter:={_as_bool_str(merged['dynamic_filter'])}",
         f"loop_closure:={_as_bool_str(merged['loop_closure'])}",
         f"rviz:={_as_bool_str(merged['rviz'])}",
@@ -303,8 +297,6 @@ def resolve_launch_plan(
     ]
     if merged['gt_file']:
         launch_args.append(f"gt_file:={merged['gt_file']}")
-    if merged['frontend']:
-        launch_args.append(f"frontend:={merged['frontend']}")
     if isinstance(merged['deskew'], bool):
         launch_args.append(f"deskew:={_as_bool_str(merged['deskew'])}")
     if merged['load_path']:
@@ -326,7 +318,6 @@ def resolve_launch_plan(
         'bag': merged['bag'],
         'gt_file': merged['gt_file'],
         'dataset': merged['dataset'],
-        'frontend': merged['frontend'] or '<YAML默认>',
         'load_path': merged['load_path'],
         'output_traj': output_traj,
         'archive_dir': archive_dir,
@@ -341,7 +332,6 @@ def _emit_shell_eval(plan: dict[str, Any]) -> str:
         f"BAG_PATH={shlex.quote(plan['bag'])}",
         f"GT_PATH={shlex.quote(plan['gt_file'])}",
         f"DATASET_NAME={shlex.quote(plan['dataset'])}",
-        f"FRONTEND_LABEL={shlex.quote(plan['frontend'])}",
         f"LOAD_PATH={shlex.quote(plan['load_path'])}",
         f"OUT_TRAJ={shlex.quote(plan['output_traj'])}",
         f"ARCHIVE_DIR={shlex.quote(plan['archive_dir'])}",

@@ -4,6 +4,7 @@ import math
 from pathlib import Path
 
 import yaml
+from scipy.spatial.transform import Rotation
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
 from launch.actions import (
@@ -26,14 +27,6 @@ _DATASET_PRESETS = {
         'lidar_frame': 'velodyne',
         'imu_frame': 'imu_link',
         'deskew': True,
-        # M2DGR 官方外参静态 TF 树：
-        #   base_footprint (地面 z=0) -> imu_link (z=0.72 m) -> velodyne ([0.27255, -0.00053, 0.17954]，离地 ~0.90 m)
-        'base_to_imu_args': ['--x', '0.0', '--y', '0.0', '--z', '0.72', '--roll', '0.0', '--pitch', '0.0', '--yaw', '0.0'],
-        'imu_to_lidar_args': [
-            '--x', '0.27255', '--y', '-0.00053', '--z', '0.17954',
-            '--roll', '0.0', '--pitch', '0.0', '--yaw', '0.0',
-        ],
-        'base_to_lidar_xyz': [0.27255, -0.00053, 0.72 + 0.17954],
     },
     'hilti': {
         'params_file': 'hilti_params.yaml',
@@ -42,16 +35,6 @@ _DATASET_PRESETS = {
         'lidar_frame': 'PandarXT-32',
         'imu_frame': 'imu_sensor_frame',
         'deskew': True,
-        # Hilti 2022 官方标定外参：旋转将 +Z_base 对齐世界垂向 (+Z_lidar)，零平移使 base_footprint 与官方 IMU 真值原点重合
-        'base_to_imu_args': [
-            '--x', '0.0', '--y', '0.0', '--z', '0.0',
-            '--qx', '0.7071068', '--qy', '-0.7071068', '--qz', '0.0', '--qw', '0.0',
-        ],
-        'imu_to_lidar_args': [
-            '--x', '-0.001', '--y', '-0.00855', '--z', '0.055',
-            '--qx', '0.7071068', '--qy', '-0.7071068', '--qz', '0.0', '--qw', '0.0',
-        ],
-        'base_to_lidar_xyz': [0.00855, 0.001, -0.055],
     },
     'geode_gamma': {
         'params_file': 'geode_gamma_params.yaml',
@@ -60,15 +43,15 @@ _DATASET_PRESETS = {
         'lidar_frame': 'livox_frame',
         'imu_frame': 'imu_link',
         'deskew': True,
-        # GEODE Device Gamma（Livox AVIA + Xsens MTi-30，gamma_config.yaml 官方标定外参）
-        'base_to_imu_args': ['--x', '0.0', '--y', '0.0', '--z', '0.0', '--roll', '0.0', '--pitch', '0.0', '--yaw', '0.0'],
-        'imu_to_lidar_args': [
-            '--x', '0.049258', '--y', '-0.012500', '--z', '0.026946',
-            '--qx', '-0.0127157', '--qy', '0.0010479', '--qz', '-0.0137474', '--qw', '0.9998241',
-        ],
-        'base_to_lidar_xyz': [0.049258, -0.012500, 0.026946],
     },
 }
+
+
+def _tf_args(pose):
+    flags = ('--x', '--y', '--z', '--qx', '--qy', '--qz', '--qw')
+    if len(pose) != 7 or not all(math.isfinite(v) for v in pose):
+        raise ValueError('Expected a finite xyz + xyzw extrinsic')
+    return [item for pair in zip(flags, map(str, pose)) for item in pair]
 
 
 def _launch_setup(context):
@@ -117,8 +100,14 @@ def _launch_setup(context):
     lidar_frame = LaunchConfiguration('lidar_frame').perform(context).strip() or preset['lidar_frame']
     imu_frame = LaunchConfiguration('imu_frame').perform(context).strip() or preset['imu_frame']
 
-    base_to_imu_args = preset['base_to_imu_args']
-    imu_to_lidar_args = preset['imu_to_lidar_args']
+    calibration = yaml.safe_load((config_dir / 'extrinsics.yaml').read_text())[dataset]
+    base_imu = calibration['base_from_imu']
+    imu_lidar = calibration['imu_from_lidar']
+    base_to_imu_args = _tf_args(base_imu)
+    imu_to_lidar_args = _tf_args(imu_lidar)
+    r_bi = Rotation.from_quat(base_imu[3:])
+    r_bl = r_bi * Rotation.from_quat(imu_lidar[3:])
+    base_to_lidar_xyz = (r_bi.apply(imu_lidar[:3]) + base_imu[:3]).tolist()
 
     actions = [
         Node(
@@ -191,7 +180,6 @@ def _launch_setup(context):
         )
 
     if gt_file or output_traj:
-        base_to_lidar_xyz = preset['base_to_lidar_xyz']
         actions.append(
             Node(
                 package='my_m2dgr_bringup',
@@ -209,6 +197,9 @@ def _launch_setup(context):
                         'slam_path_topic': '/mapping/trajectory',
                         'localization_mode': bool(reference),
                         'base_to_lidar_xyz': base_to_lidar_xyz,
+                        'base_from_lidar_xyzw': r_bl.as_quat().tolist(),
+                        'base_from_imu_xyzw': r_bi.as_quat().tolist(),
+                        'gt_is_imu_pose': dataset == 'hilti',
                         'rtk_reference': LaunchConfiguration('rtk_reference').perform(context),
                         'gt_diagnostic_offset_sec': float(
                             LaunchConfiguration('gt_diagnostic_offset_sec').perform(context)),

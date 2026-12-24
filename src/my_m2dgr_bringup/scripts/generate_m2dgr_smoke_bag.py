@@ -4,10 +4,12 @@
 import argparse
 import math
 from pathlib import Path
-import shutil
+import tempfile
 import struct
 
 import numpy as np
+import yaml
+from scipy.spatial.transform import Rotation
 from builtin_interfaces.msg import Time
 from rclpy.serialization import serialize_message
 import rosbag2_py
@@ -134,17 +136,47 @@ def main():
     parser.add_argument('--bag-out', required=True, help='Output ROS 2 bag directory')
     parser.add_argument('--gt-out', required=True, help='Output TUM GT .txt path')
     parser.add_argument('--duration', type=float, default=19.5, help='Duration in seconds')
+    parser.add_argument('--extrinsics', type=Path, help='Path to the shared extrinsics.yaml')
     args = parser.parse_args()
+    if not math.isfinite(args.duration) or args.duration < 0.1:
+        parser.error('duration must be finite and at least 0.1 s')
 
-    bag_dir = Path(args.bag_out).expanduser().resolve()
-    gt_path = Path(args.gt_out).expanduser().resolve()
-    if bag_dir.exists():
-        shutil.rmtree(bag_dir)
+    bag_dir = Path(args.bag_out).expanduser().absolute()
+    gt_path = Path(args.gt_out).expanduser().absolute()
+    if bag_dir.exists() or bag_dir.is_symlink():
+        parser.error(f'Refusing to replace an existing bag or directory: {bag_dir}')
+    if gt_path.is_symlink() or (gt_path.exists() and not gt_path.is_file()):
+        parser.error(f'Invalid ground truth destination: {gt_path}')
+    if gt_path.resolve().is_relative_to(bag_dir.resolve()):
+        parser.error('Store ground truth outside the bag directory')
+    calibration = args.extrinsics or Path(__file__).resolve().parents[1] / 'config/extrinsics.yaml'
+    if not args.extrinsics and not calibration.is_file():
+        from ament_index_python.packages import get_package_share_directory
+        calibration = Path(get_package_share_directory('my_m2dgr_bringup')) / 'config/extrinsics.yaml'
+    sensors = yaml.safe_load(calibration.read_text())['m2dgr']
     bag_dir.parent.mkdir(parents=True, exist_ok=True)
     gt_path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=bag_dir.parent, prefix='.smoke-') as temp:
+        staging = Path(temp) / bag_dir.name
+        gt = generate(staging, args.duration, sensors)
+        if gt_path.exists():
+            if gt_path.read_text(encoding='utf-8') != gt:
+                parser.error(f'Refusing to overwrite different ground truth: {gt_path}')
+        else:
+            with gt_path.open('x', encoding='utf-8') as f:
+                f.write(gt)
+        if bag_dir.exists() or bag_dir.is_symlink():
+            parser.error(f'Output appeared during generation: {bag_dir}')
+        staging.rename(bag_dir)
+    print(f'[SmokeBag] Generated {bag_dir} and verified {gt_path}')
 
-    # Official M2DGR extrinsics: base_footprint -> imu_link (0,0,0.60) -> velodyne (0.27255,-0.00053,0.17954)
-    lidar_in_base = np.array([0.27255, -0.00053, 0.60 + 0.17954], dtype=np.float64)
+
+def generate(bag_dir: Path, duration: float, sensors: dict) -> str:
+    base_imu = sensors['base_from_imu']
+    imu_lidar = sensors['imu_from_lidar']
+    r_bi = Rotation.from_quat(base_imu[3:])
+    lidar_in_base = r_bi.apply(imu_lidar[:3]) + base_imu[:3]
+    r_bl = (r_bi * Rotation.from_quat(imu_lidar[3:])).as_matrix()
     gyro_bias = np.array([0.008, -0.006, 0.015], dtype=np.float64)
 
     static_world = build_static_campus_world()
@@ -166,10 +198,10 @@ def main():
     # Interleave 150 Hz IMU and 10 Hz Velodyne VLP-32C scans in strict timestamp order
     events = []
     imu_dt = 1.0 / 150.0
-    n_imu = int(args.duration / imu_dt)
+    n_imu = int(duration / imu_dt)
     for k in range(n_imu):
         events.append((k * imu_dt, 'imu'))
-    n_lidar = int(args.duration / 0.1)
+    n_lidar = int(duration / 0.1)
     for k in range(n_lidar):
         events.append((k * 0.1 + 0.002, 'lidar'))
     events.sort(key=lambda e: e[0])
@@ -207,7 +239,7 @@ def main():
             rel_w = world_pts - lidar_w
             dists = np.linalg.norm(rel_w, axis=1)
             mask = (dists >= 0.8) & (dists <= 30.0)
-            rel_l = (r_wb.T @ rel_w[mask].T).T
+            rel_l = ((r_wb @ r_bl).T @ rel_w[mask].T).T
 
             # Assign azimuth-proportional per-point time in [-0.095, 0.0] and inject realistic rotational distortion!
             az = np.arctan2(rel_l[:, 1], rel_l[:, 0])
@@ -228,8 +260,7 @@ def main():
             writer.write('/velodyne_points', serialize_message(msg), ts_ns)
 
     del writer
-    gt_path.write_text(''.join(gt_lines), encoding='utf-8')
-    print(f'[SmokeBag] Generated {bag_dir} ({n_lidar} scans, {n_imu} IMU msgs) and {gt_path}')
+    return ''.join(gt_lines)
 
 
 if __name__ == '__main__':

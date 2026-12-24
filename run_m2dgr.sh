@@ -87,6 +87,7 @@ set -u
 if [[ "${NEED_SMOKE_GEN}" -eq 1 ]]; then
   echo "[M2DGR] 自动生成 M2DGR 格式验证数据包..."
   ros2 run my_m2dgr_bringup generate_m2dgr_smoke_bag.py \
+    --extrinsics "${ROOT_DIR}/src/my_m2dgr_bringup/config/extrinsics.yaml" \
     --bag-out "${ROOT_DIR}/bags/m2dgr_smoke_test" \
     --gt-out "${ROOT_DIR}/gt/m2dgr_smoke_test_gt.txt"
 fi

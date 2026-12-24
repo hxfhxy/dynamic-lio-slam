@@ -6,6 +6,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+import subprocess
 
 SCRIPT_DIR = Path(__file__).resolve().parents[1] / 'scripts'
 sys.path.insert(0, str(SCRIPT_DIR))
@@ -18,6 +19,27 @@ from resolve_launch_config import (  # noqa: E402
 
 
 class LaunchConfigTest(unittest.TestCase):
+    def test_generator_preserves_existing_bag_and_gt(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bag, gt = root / 'bag', root / 'gt.txt'
+            bag.mkdir()
+            sentinel = bag / 'keep.txt'
+            sentinel.write_text('keep')
+            gt.write_text('existing')
+            cmd = [sys.executable, str(SCRIPT_DIR / 'generate_m2dgr_smoke_bag.py'),
+                   '--gt-out', str(gt), '--duration', '0.2', '--bag-out']
+            first = subprocess.run(cmd + [str(bag)], capture_output=True, text=True)
+            self.assertNotEqual(first.returncode, 0)
+            self.assertIn('Refusing to replace', first.stderr)
+            self.assertEqual(sentinel.read_text(), 'keep')
+            fresh = root / 'fresh'
+            second = subprocess.run(cmd + [str(fresh)], capture_output=True, text=True)
+            self.assertNotEqual(second.returncode, 0)
+            self.assertIn('Refusing to overwrite', second.stderr)
+            self.assertFalse(fresh.exists())
+            self.assertEqual(gt.read_text(), 'existing')
+
     def test_repo_default_launch_json_is_valid(self):
         repo_root = Path(__file__).resolve().parents[3]
         cfg_path = repo_root / 'config' / 'launch.json'

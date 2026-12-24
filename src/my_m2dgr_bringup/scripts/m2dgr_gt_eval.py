@@ -3,11 +3,14 @@
 
 import bisect
 import math
+import signal
 import time
 from pathlib import Path
 
 import numpy as np
 import rclpy
+from scipy.spatial.transform import Rotation
+from rclpy.executors import ExternalShutdownException
 from geometry_msgs.msg import PoseStamped
 from nav_msgs.msg import Odometry, Path as NavPath
 from rclpy.node import Node
@@ -134,6 +137,13 @@ class M2DGRGroundTruthEvaluator(Node):
         slam_path_topic = self.declare_parameter('slam_path_topic', '/mapping/trajectory').value
         b2l = self.declare_parameter('base_to_lidar_xyz', [0.27255, -0.00053, 0.72 + 0.17954]).value
         self.base_to_lidar_xyz = np.asarray(b2l, dtype=np.float64)
+        self.base_from_lidar = Rotation.from_quat(self.declare_parameter(
+            'base_from_lidar_xyzw', [0., 0., 0., 1.]).value)
+        self.base_from_imu = Rotation.from_quat(self.declare_parameter(
+            'base_from_imu_xyzw', [0., 0., 0., 1.]).value)
+        self.gt_is_imu_pose = self.declare_parameter('gt_is_imu_pose', False).value
+        self.gt_imu_rotations = None
+        self.gt_display_transform = None
         self.max_sync_diff = float(self.declare_parameter('max_sync_diff', 0.05).value)
         self.gt_diagnostic_offset_sec = float(
             self.declare_parameter('gt_diagnostic_offset_sec', 0.0).value)
@@ -183,7 +193,7 @@ class M2DGRGroundTruthEvaluator(Node):
                         # M2DGR Leica 全站仪真值列序为左手系 (N, E, H)，交换前两列还原为右手系 ENU (E, N, H)
                         self.gt_pos = self.gt_pos[:, [1, 0, 2]]
                         # 车体底盘 -> IMU -> Velodyne 平移，叠加经轨迹反演验证的棱镜杆臂偏移（Velodyne 前向 +X）
-                        self.reference_offset = np.array([0.27255, -0.00053, 0.72 + 0.17954]) + np.array(
+                        self.reference_offset = self.base_to_lidar_xyz + np.array(
                             [0.21374, -0.00146, 0.68356])
                         self.interpolation_gap = 0.5
                         self.get_logger().info(
@@ -201,6 +211,10 @@ class M2DGRGroundTruthEvaluator(Node):
                             f'base-to-reference translation={self.reference_offset.tolist()} m')
                     else:
                         r0 = quat_to_rot(*gt_quats[0])
+                        if self.gt_is_imu_pose and np.any(gt_quats):
+                            # Keep the GT world's up axis. Hilti's IMU points down.
+                            self.gt_imu_rotations = Rotation.from_quat(gt_quats)
+                            r0 = np.eye(3)
                         p0 = self.gt_pos[0]
                         self.gt_local_pos = (r0.T @ (self.gt_pos - p0).T).T
                     self.align_gt_yaw_only = (
@@ -237,7 +251,12 @@ class M2DGRGroundTruthEvaluator(Node):
         if len(self.gt_local_pos) == 0:
             return
         positions = self.gt_local_pos
-        if self.reference_offset is not None:
+        if self.gt_imu_rotations is not None:
+            if self.gt_display_transform is None:
+                return
+            rot, trans = self.gt_display_transform
+            positions = positions @ rot.T + trans
+        elif self.reference_offset is not None:
             # Fit the reference trajectory to odom once the motion constrains the alignment.
             if len(self.matched_est) < 5:
                 return
@@ -295,6 +314,18 @@ class M2DGRGroundTruthEvaluator(Node):
                     best_i = cand
         return self.gt_local_pos[best_i] if best_i >= 0 else None
 
+    def _anchor_imu_gt(self, t, pos, odom_from_base, reference):
+        # Use the first synchronized base pose to anchor heading and origin,
+        # without applying an upside-down IMU rotation to the GT positions.
+        idx = bisect.bisect_left(self.gt_stamps, t)
+        i = min((k for k in (idx - 1, idx) if 0 <= k < len(self.gt_stamps)),
+                key=lambda k: abs(self.gt_stamps[k] - t))
+        alignment = odom_from_base * self.base_from_imu * self.gt_imu_rotations[i].inv()
+        forward = alignment.apply([1., 0., 0.])
+        yaw = math.atan2(forward[1], forward[0])
+        rot = Rotation.from_euler('z', yaw).as_matrix()
+        self.gt_display_transform = (rot, pos - rot @ reference)
+
     def _on_odom(self, msg: Odometry):
         t = float(msg.header.stamp.sec) + float(msg.header.stamp.nanosec) * 1e-9
         p = msg.pose.pose.position
@@ -308,6 +339,9 @@ class M2DGRGroundTruthEvaluator(Node):
 
         reference = self._match_reference(t)
         if reference is not None:
+            if self.gt_imu_rotations is not None and self.gt_display_transform is None:
+                self._anchor_imu_gt(t, pos, Rotation.from_quat([q.x, q.y, q.z, q.w]), reference)
+                self._publish_gt_path()
             if self.reference_offset is not None:
                 pos = pos + quat_to_rot(q.x, q.y, q.z, q.w) @ self.reference_offset
             self.matched_est.append(pos)
@@ -326,8 +360,9 @@ class M2DGRGroundTruthEvaluator(Node):
 
     def _base_record(self, t, x, y, z, qx, qy, qz, qw):
         # Both live Path and the drained archive describe the lidar origin.
-        pos = np.array([x, y, z]) - quat_to_rot(qx, qy, qz, qw) @ self.base_to_lidar_xyz
-        return (t, *pos, qx, qy, qz, qw)
+        world_from_base = Rotation.from_quat([qx, qy, qz, qw]) * self.base_from_lidar.inv()
+        pos = np.array([x, y, z]) - world_from_base.apply(self.base_to_lidar_xyz)
+        return (t, *pos, *world_from_base.as_quat())
 
     def _read_drained_path(self):
         if self.localizing or not self.mapping_archive:
@@ -510,13 +545,19 @@ def main():
     node = M2DGRGroundTruthEvaluator()
     try:
         rclpy.spin(node)
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, ExternalShutdownException):
         pass
     finally:
-        node.finalize()
-        node.destroy_node()
-        if rclpy.ok():
-            rclpy.shutdown()
+        # Launch can forward SIGINT again after a process-group interrupt.
+        # Allow the mapper to drain before saving the final TUM files.
+        previous = signal.signal(signal.SIGINT, signal.SIG_IGN)
+        try:
+            node.finalize()
+        finally:
+            node.destroy_node()
+            if rclpy.ok():
+                rclpy.shutdown()
+            signal.signal(signal.SIGINT, previous)
 
 
 if __name__ == '__main__':

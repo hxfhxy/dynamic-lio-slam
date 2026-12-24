@@ -5,6 +5,8 @@ import tempfile
 import unittest
 
 import numpy as np
+import yaml
+from scipy.spatial.transform import Rotation
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 from m2dgr_gt_eval import M2DGRGroundTruthEvaluator, fit_yaw_se3
@@ -15,6 +17,7 @@ class KeyframeATE(unittest.TestCase):
         evaluator = M2DGRGroundTruthEvaluator.__new__(M2DGRGroundTruthEvaluator)
         evaluator.localizing = False
         evaluator.base_to_lidar_xyz = np.array([.25, 0., .9])
+        evaluator.base_from_lidar = Rotation.identity()
         evaluator.reference_offset = None
         evaluator.interpolation_gap = .05
         evaluator.est_records = []
@@ -48,6 +51,36 @@ class KeyframeATE(unittest.TestCase):
         evaluator.localizing = True
         self.assertIsNone(evaluator._paired_keyframe_stats())
 
+    def test_geode_pose_is_converted_to_base_including_rotation(self):
+        calibration = yaml.safe_load((Path(__file__).parents[1] /
+                                      'config/extrinsics.yaml').read_text())['geode_gamma']
+        extrinsic = calibration['imu_from_lidar']
+        ev = M2DGRGroundTruthEvaluator.__new__(M2DGRGroundTruthEvaluator)
+        ev.base_to_lidar_xyz = np.asarray(extrinsic[:3])
+        ev.base_from_lidar = Rotation.from_quat(extrinsic[3:])
+        base = Rotation.from_euler('xyz', [.21, -.3, 1.1])
+        position = np.array([3.5, -1.1, 2.])
+        sensor_position = position + base.apply(ev.base_to_lidar_xyz)
+        sensor_rotation = (base * ev.base_from_lidar).as_quat()
+        record = ev._base_record(42., *sensor_position, *sensor_rotation)
+        np.testing.assert_allclose(record[1:4], position, atol=1e-12)
+        np.testing.assert_allclose(Rotation.from_quat(record[4:]).as_matrix(),
+                                   base.as_matrix(), atol=1e-12)
+
+    def test_hilti_first_matched_base_anchors_gt_without_inverting_z(self):
+        ev = M2DGRGroundTruthEvaluator.__new__(M2DGRGroundTruthEvaluator)
+        ev.gt_stamps = [10., 11.]
+        ev.base_from_imu = Rotation.from_quat([.7071068, -.7071068, 0., 0.])
+        world_base = Rotation.from_euler('z', 1.3)
+        ev.gt_imu_rotations = Rotation.concatenate(
+            [ev.base_from_imu, world_base * ev.base_from_imu])
+        ref = np.array([4., 3., 1.])
+        ev._anchor_imu_gt(11.002, np.zeros(3), Rotation.identity(), ref)
+        rot, trans = ev.gt_display_transform
+        np.testing.assert_allclose(rot @ ref + trans, np.zeros(3), atol=1e-12)
+        step = world_base.apply([1., 0., -3.])
+        np.testing.assert_allclose(rot @ step, [1., 0., -3.], atol=1e-12)
+
     def test_position_only_gt_yaw_aligns_without_roll_and_stays_anchored(self):
         class DummyClock:
             def now(self):
@@ -67,6 +100,7 @@ class KeyframeATE(unittest.TestCase):
         evaluator = M2DGRGroundTruthEvaluator.__new__(M2DGRGroundTruthEvaluator)
         evaluator.reference_offset = None
         evaluator.align_gt_yaw_only = True
+        evaluator.gt_imu_rotations = None
         evaluator.gt_local_pos = np.array([
             [0.0, 0.0, 0.0],
             [-1.0, 10.0, -0.2],

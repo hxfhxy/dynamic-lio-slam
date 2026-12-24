@@ -100,7 +100,8 @@ dynamic_point_filter:
     cluster_padding: 0.15
     map_window_radius: 14.0
     reliable_replay: true
-    tf_wait_timeout: 0.06
+    # 帧头打戳，等约 100 ms 帧尾 IMU 和里程计处理完成，超时仅透传。
+    tf_wait_timeout: 0.30
     filter_self_box: true
     self_filter_min: [-0.50, -0.30, -0.55]
     self_filter_max: [0.45, 0.62, 0.30]

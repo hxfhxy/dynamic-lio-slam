@@ -49,6 +49,13 @@ install(DIRECTORY include/
 
 if(BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)
+  find_package(ament_cmake_test REQUIRED)
+  find_package(Python3 REQUIRED COMPONENTS Interpreter)
+  ament_add_test(delayed_tf
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test/test_delayed_tf.py
+      $<TARGET_FILE:dynamic_point_filter>
+    GENERATE_RESULT_FOR_RETURN_CODE_ZERO TIMEOUT 30
+    ENV ROS_LOCALHOST_ONLY=1 ROS_DOMAIN_ID=176 ROS_LOG_DIR=/tmp/my_nav2_delayed_tf_logs)
   ament_add_gtest(test_static_dynamic_filter test/test_static_dynamic_filter.cpp)
   target_link_libraries(test_static_dynamic_filter static_dynamic_filter)
 endif()

@@ -268,3 +268,30 @@ TEST(StaticDynamicFilterTest, DetectsPedestrianOnElevatedFloorIn6DoF)
   ASSERT_EQ(res.dynamic_clusters.size(), 1u);
   EXPECT_NEAR(res.dynamic_clusters.front().cx, 2.27, 0.20);
 }
+
+TEST(StaticDynamicFilterTest, DuplicateBeamsCountOnceInDenseAndSparseWindows)
+{
+  // Both windows cover the wall. The second exceeds the local mask budget.
+  for (double range : {5.0, 1000.0}) {
+    StaticDynamicFilter::Config cfg;
+    cfg.free_ray_max_range = range;
+    Eigen::Isometry3d pose = Eigen::Isometry3d::Identity();
+    pose.translation() = Eigen::Vector3d(-10.08, -3.6, 0.25);
+    std::vector<Eigen::Vector3d> wall;
+    addWall(wall, 4.5, -2.0, 2.0, -0.10, 0.90);
+    const auto original = wall;
+    for (int repeat = 0; repeat < 6; ++repeat) {
+      wall.insert(wall.end(), original.begin(), original.end());
+    }
+    auto walk_in = wall;
+    addPedestrian(walk_in, 2.0, 0.0);
+    for (int frames : {1, cfg.min_free_count}) {
+      StaticDynamicFilter filter(cfg);
+      for (int i = 0; i < frames; ++i) {
+        filter.processScan(i * 0.1, pose, wall);
+      }
+      const auto result = filter.processScan(frames * 0.1, pose, walk_in);
+      EXPECT_EQ(result.dynamic_clusters.size(), frames == 1 ? 0u : 1u);
+    }
+  }
+}

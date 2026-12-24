@@ -1,5 +1,8 @@
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <deque>
+#include <iostream>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -102,11 +105,20 @@ public:
       scan_topic, rclcpp::SensorDataQoS().keep_last(1),
       std::bind(&DynamicPointFilterNode::onScan, this, std::placeholders::_1));
 
+    // The odometry publisher may need IMU samples from the end of this scan.
+    // Never block /clock or the subscription waiting on a future transform.
+    tf_timer_ = create_wall_timer(std::chrono::milliseconds(5), [this] {drainPending();});
     RCLCPP_INFO(
       get_logger(),
       "DynamicPointFilter listening on %s & %s -> publishing %s, %s, %s, %s",
       points_topic.c_str(), scan_topic.c_str(), static_points_topic.c_str(),
       dynamic_points_topic.c_str(), static_scan_topic.c_str(), clusters_topic.c_str());
+  }
+
+  ~DynamicPointFilterNode() override
+  {
+    std::cout << "[Dynamic TF summary] matched=" << matched_ << " skipped=" << skipped_
+              << " pending=" << pending_.size() << std::endl;
   }
 
 private:
@@ -123,6 +135,7 @@ private:
     sensor_msgs::PointCloud2Modifier modifier(msg);
     modifier.setPointCloud2FieldsByString(1, "xyz");
     modifier.resize(points.size());
+    if (points.empty()) {return msg;}
     sensor_msgs::PointCloud2Iterator<float> ox(msg, "x");
     sensor_msgs::PointCloud2Iterator<float> oy(msg, "y");
     sensor_msgs::PointCloud2Iterator<float> oz(msg, "z");
@@ -137,46 +150,67 @@ private:
     return msg;
   }
 
-  void onCloud(const sensor_msgs::msg::PointCloud2::SharedPtr msg)
+  using PointCloud = sensor_msgs::msg::PointCloud2;
+  using Clock = std::chrono::steady_clock;
+  struct Pending
   {
-    if (msg->header.frame_id.empty()) {
-      return;
-    }
+    PointCloud::SharedPtr cloud;
+    Clock::time_point queued;
+  };
 
-    const rclcpp::Time stamp(msg->header.stamp);
-    Eigen::Isometry3d odom_from_sensor = Eigen::Isometry3d::Identity();
-    Eigen::Isometry3d base_from_sensor = Eigen::Isometry3d::Identity();
-    bool have_tf = false;
-    bool have_base_tf = false;
-    try {
-      geometry_msgs::msg::TransformStamped tf_os;
-      if (tf_buffer_->canTransform(
-          odom_frame_, msg->header.frame_id, stamp, tf2::durationFromSec(tf_wait_timeout_)))
-      {
-        tf_os = tf_buffer_->lookupTransform(odom_frame_, msg->header.frame_id, stamp);
-      } else {
-        tf_os = tf_buffer_->lookupTransform(odom_frame_, msg->header.frame_id, tf2::TimePointZero);
+  void onCloud(PointCloud::SharedPtr msg)
+  {
+    if (msg->header.frame_id.empty() || msg->data.empty()) {return;}
+    if (pending_.size() >= 16) {passThrough();}
+    pending_.push_back({std::move(msg), Clock::now()});
+    drainPending();
+  }
+
+  void passThrough()
+  {
+    const auto msg = pending_.front().cloud;
+    pending_.pop_front();
+    ++skipped_;
+    static_points_pub_->publish(*msg);
+    dynamic_points_pub_->publish(buildCloud(msg->header, {}));
+    geometry_msgs::msg::PoseArray empty;
+    empty.header.frame_id = odom_frame_;
+    empty.header.stamp = msg->header.stamp;
+    clusters_pub_->publish(empty);
+    RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 3000,
+      "No time-aligned TF for cloud, skipping dynamic classification (total=%zu)", skipped_);
+  }
+
+  void drainPending()
+  {
+    while (!pending_.empty()) {
+      const auto msg = pending_.front().cloud;
+      const rclcpp::Time stamp(msg->header.stamp);
+      // Zero means "latest" in tf2 and is not evidence at this scan's stamp.
+      if (stamp.nanoseconds() == 0) {passThrough(); continue;}
+      Eigen::Isometry3d odom_from_sensor, base_from_sensor;
+      try {
+        odom_from_sensor = tf2::transformToEigen(tf_buffer_->lookupTransform(
+          odom_frame_, msg->header.frame_id, stamp));
+        base_from_sensor = tf2::transformToEigen(tf_buffer_->lookupTransform(
+          base_frame_, msg->header.frame_id, stamp));
+      } catch (const tf2::TransformException &) {
+        const auto age = std::chrono::duration<double>(Clock::now() - pending_.front().queued);
+        if (age.count() < tf_wait_timeout_) {return;}
+        passThrough();
+        continue;
       }
-      odom_from_sensor = tf2::transformToEigen(tf_os);
-      have_tf = true;
-
-      const auto tf_bs = tf_buffer_->lookupTransform(
-        base_frame_, msg->header.frame_id, tf2::TimePointZero);
-      base_from_sensor = tf2::transformToEigen(tf_bs);
-      have_base_tf = true;
-    } catch (const tf2::TransformException & ex) {
-      RCLCPP_WARN_THROTTLE(
-        get_logger(), *get_clock(), 2000,
-        "DynamicPointFilter waiting for TF %s <- %s (passing through): %s",
-        odom_frame_.c_str(), msg->header.frame_id.c_str(), ex.what());
+      pending_.pop_front();
+      ++matched_;
+      processCloud(msg, odom_from_sensor, base_from_sensor);
     }
+  }
 
-    if (!have_tf) {
-      static_points_pub_->publish(*msg);
-      dynamic_points_pub_->publish(buildCloud(msg->header, {}));
-      return;
-    }
-
+  void processCloud(
+    const PointCloud::SharedPtr & msg, const Eigen::Isometry3d & odom_from_sensor,
+    const Eigen::Isometry3d & base_from_sensor)
+  {
+    const rclcpp::Time stamp(msg->header.stamp);
     const size_t total = static_cast<size_t>(msg->width) * static_cast<size_t>(msg->height);
     std::vector<Eigen::Vector3d> pts;
     pts.reserve(total);
@@ -191,7 +225,7 @@ private:
     {
       std::lock_guard<std::mutex> lock(filter_mutex_);
       result = filter_->processScan(
-        stamp.seconds(), odom_from_sensor, pts, have_base_tf ? &base_from_sensor : nullptr);
+        stamp.seconds(), odom_from_sensor, pts, &base_from_sensor);
     }
 
     std::vector<Eigen::Vector3d> static_pts;
@@ -246,16 +280,11 @@ private:
     bool have_tf = false;
     try {
       const rclcpp::Time stamp(msg->header.stamp);
-      geometry_msgs::msg::TransformStamped tf_os;
-      if (tf_buffer_->canTransform(
-          odom_frame_, msg->header.frame_id, stamp, tf2::durationFromSec(0.02)))
-      {
-        tf_os = tf_buffer_->lookupTransform(odom_frame_, msg->header.frame_id, stamp);
-      } else {
-        tf_os = tf_buffer_->lookupTransform(odom_frame_, msg->header.frame_id, tf2::TimePointZero);
+      if (stamp.nanoseconds() != 0) {
+        odom_from_scan = tf2::transformToEigen(tf_buffer_->lookupTransform(
+          odom_frame_, msg->header.frame_id, stamp));
+        have_tf = true;
       }
-      odom_from_scan = tf2::transformToEigen(tf_os);
-      have_tf = true;
     } catch (const tf2::TransformException &) {
       have_tf = false;
     }
@@ -351,6 +380,9 @@ private:
   std::string base_frame_;
   double scan_extra_margin_{0.10};
   double tf_wait_timeout_{0.05};
+  size_t matched_{0}, skipped_{0};
+  std::deque<Pending> pending_;
+  rclcpp::TimerBase::SharedPtr tf_timer_;
   std::unique_ptr<StaticDynamicFilter> filter_;
   std::mutex filter_mutex_;
   std::shared_ptr<tf2_ros::Buffer> tf_buffer_;

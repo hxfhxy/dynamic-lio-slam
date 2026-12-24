@@ -104,9 +104,35 @@ void StaticDynamicFilter::updateFreeSpace(
   const double min_z = ground_z + config_.min_cluster_z;
   const double max_z = ground_z + config_.max_cluster_z;
 
+  // Each cell contributes once per scan. Mark occupied cells first so they
+  // always take precedence over free rays, including repeated beam crossings.
+  // A bounded local bitmap avoids a hash lookup at every step of every beam.
+  const double radius = std::ceil(config_.free_ray_max_range * inv_xy);
+  const double height = std::ceil((max_z - min_z) * inv_z);
+  const double side = 2 * radius + 3;
+  const bool dense = radius >= 0 && height >= 0 && side * side * (height + 2) <= 8 * 1024 * 1024;
+  const size_t width = dense ? static_cast<size_t>(side) : 0;
+  const size_t depth = dense ? static_cast<size_t>(height + 2) : 0;
+  const int64_t x0 = dense ? static_cast<int64_t>(std::floor(sensor_origin.x() * inv_xy) - radius - 1) : 0;
+  const int64_t y0 = dense ? static_cast<int64_t>(std::floor(sensor_origin.y() * inv_xy) - radius - 1) : 0;
+  const int64_t z0 = dense ? static_cast<int64_t>(std::floor(min_z * inv_z)) : 0;
+  std::vector<uint8_t> visited(width * width * depth, 0);
+  std::unordered_set<GridKey, GridKeyHash> outside;
+  const auto first_visit = [&](const GridKey & key) {
+      const size_t x = static_cast<size_t>(key.x - x0);
+      const size_t y = static_cast<size_t>(key.y - y0);
+      const size_t z = static_cast<size_t>(key.z - z0);
+      if (x >= width || y >= width || z >= depth) {
+        // Distant endpoints and configurations larger than the memory budget.
+        return outside.insert(key).second;
+      }
+      auto & flag = visited[(x * width + y) * depth + z];
+      if (flag) {return false;}
+      flag = 1;
+      return true;
+    };
+
   // 1. 记录本帧被静态点占据的体素，防止薄桌腿/墙边缘被相邻射线误刷成自由空间
-  std::unordered_set<GridKey, GridKeyHash> current_static_occ;
-  current_static_occ.reserve(world_points.size() / 4 + 64);
   for (size_t i = 0; i < world_points.size(); ++i) {
     if (!valid_mask[i] || dynamic_mask[i]) {
       continue;
@@ -120,7 +146,7 @@ void StaticDynamicFilter::updateFreeSpace(
       static_cast<int32_t>(std::floor(wp.y() * inv_xy)),
       static_cast<int32_t>(std::floor(wp.z() * inv_z))
     };
-    if (current_static_occ.insert(k).second) {
+    if (first_visit(k)) {
       auto & cell = free_map_[k];
       if (cell.occ_count < 100) {
         ++cell.occ_count;
@@ -130,8 +156,6 @@ void StaticDynamicFilter::updateFreeSpace(
   }
 
   // 2. 沿每条（按步长抽样的）有效射线推进，将端点前方的悬空体素记入自由空间证据
-  std::unordered_set<GridKey, GridKeyHash> visited_free;
-  visited_free.reserve(4096);
   for (size_t i = 0; i < world_points.size(); i += static_cast<size_t>(config_.ray_stride)) {
     if (!valid_mask[i]) {
       continue;
@@ -153,10 +177,7 @@ void StaticDynamicFilter::updateFreeSpace(
         static_cast<int32_t>(std::floor(p.y() * inv_xy)),
         static_cast<int32_t>(std::floor(p.z() * inv_z))
       };
-      if (current_static_occ.count(k) > 0) {
-        continue;
-      }
-      if (visited_free.insert(k).second) {
+      if (first_visit(k)) {
         auto & cell = free_map_[k];
         // 若某格历史上只被短暂占过（例如首帧行人的出生点），连续被清空且距上次占据超 1.5s 后才允许洗白
         if (cell.occ_count > 0 && cell.occ_count <= 3 && (stamp_s - cell.last_occ_s) > 1.5) {

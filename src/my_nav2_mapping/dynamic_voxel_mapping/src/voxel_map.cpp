@@ -26,9 +26,9 @@ bool crossesVoxel(const Eigen::Vector3d & origin, const Eigen::Vector3d & direct
     if (near > far) {std::swap(near, far);}
     entry = std::max(entry, near);
     exit = std::min(exit, far);
-    if (entry > exit) {return false;}
+    if (entry >= exit) {return false;}
   }
-  return entry <= exit;
+  return entry < exit;
 }
 }  // namespace
 
@@ -220,8 +220,12 @@ void VoxelMap::integrate(
         if (adaptive && (cell.keyframe_hits >= 4 || near_ground)) {
           // Persistent and near-ground structures require stronger evidence:
           // a measured finite ray must traverse the actual voxel bounds.
-          const Eigen::Vector3d lower = leaf * Eigen::Vector3d(index.x, index.y, index.z);
-          const Eigen::Vector3d upper = lower + Eigen::Vector3d::Constant(leaf);
+          // Ignore tangent and near-face rays. At 5 cm, leave a 1 mm strip
+          // on each face. This only changes clearance, never voxel membership.
+          const double inset = 0.02 * leaf;
+          const Eigen::Vector3d corner = leaf * Eigen::Vector3d(index.x, index.y, index.z);
+          const Eigen::Vector3d lower = corner.array() + inset;
+          const Eigen::Vector3d upper = corner.array() + (leaf - inset);
           bool confirmed = false;
           for (int de = -1; de <= 1 && !confirmed; ++de) {
             const int e = eb + de;

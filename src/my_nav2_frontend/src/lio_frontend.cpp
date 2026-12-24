@@ -14,6 +14,7 @@
 #include <utility>
 #include <vector>
 
+#include "dynamic_voxel_mapping/measured_points.hpp"
 #include "geometry_msgs/msg/pose.hpp"
 #include "geometry_msgs/msg/pose_array.hpp"
 #include "geometry_msgs/msg/transform_stamped.hpp"
@@ -756,7 +757,8 @@ private:
     const Eigen::Isometry3d sensor_pose = publish_navigation_odom_ ?
       world_to_odom_ * accumulated_ : accumulated_;
     keyframe.pose = tf2::toMsg(sensor_pose);
-    pcl::toROSMsg(*downsample(cloud, mapping_leaf_), keyframe.cloud);
+    // Only original returns can supply clearance evidence in the backend.
+    pcl::toROSMsg(*dynamic_voxel_mapping::measuredVoxelSample(*cloud, mapping_leaf_), keyframe.cloud);
     keyframe.cloud.header.stamp = stamp;
     keyframe.cloud.header.frame_id = lidar_frame_;
     last_mapping_stamp_ = rclcpp::Time(stamp).nanoseconds();

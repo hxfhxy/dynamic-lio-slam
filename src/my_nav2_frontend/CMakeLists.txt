@@ -48,6 +48,9 @@ target_include_directories(lio_filter SYSTEM PRIVATE ${small_gicp_SOURCE_DIR}/in
 target_link_libraries(lio_filter keyframe_submap Eigen3::Eigen)
 
 add_executable(lio_frontend src/lio_frontend.cpp)
+# Share the header-only measured-return sampler with the embedded mapping library.
+target_include_directories(lio_frontend PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/../my_nav2_mapping/dynamic_voxel_mapping/include)
 target_include_directories(lio_frontend SYSTEM PRIVATE
   ${PCL_INCLUDE_DIRS}
 )

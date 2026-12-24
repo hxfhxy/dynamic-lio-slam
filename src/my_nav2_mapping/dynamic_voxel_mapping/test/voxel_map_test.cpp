@@ -1,4 +1,5 @@
 #include "dynamic_voxel_mapping/voxel_map.hpp"
+#include "dynamic_voxel_mapping/measured_points.hpp"
 
 #include <algorithm>
 #include <cstdlib>
@@ -132,6 +133,41 @@ int main()
     for (int i = 0; i < 3; ++i) {rehit_static.addScan(crossing, pose);}
     if (!hasNear(*rehit_static.centroids(), stable_target)) {
       std::cerr << "Static voxel erased despite re-hit resetting clear_misses\n";
+      return EXIT_FAILURE;
+    }
+  }
+
+  // The mean of two unobstructed rays would falsely cross the old voxel.
+  // Both the measured sample and a repeated boundary graze must leave it alone.
+  {
+    const Eigen::Vector3d target(6.025, .025, .225);
+    Cloud occupied = background();
+    occupied.emplace_back(6.025f, .025f, .225f);
+    Cloud pair = background();
+    pair.emplace_back(9.51f, .060f, .307f);
+    pair.emplace_back(9.51f, .091f, .343f);
+    const auto sampled = measuredVoxelSample(pair, .05);
+    if (sampled->size() + 1 != pair.size() ||
+      (sampled->back().y != .060f && sampled->back().y != .091f))
+    {
+      std::cerr << "Sampling must keep an original return\n";
+      return EXIT_FAILURE;
+    }
+    auto survives = [&](const Cloud & test) {
+        VoxelMap grid({.05, 10000, ClearingMode::AdaptiveFiniteReturns});
+        for (int i = 0; i < 50; ++i) {grid.addScan(occupied, pose);}
+        for (int i = 0; i < 6; ++i) {grid.addScan(test, pose);}
+        return hasNear(*grid.centroids(), target);
+      };
+    auto beam = [](float y) {
+        Cloud scan = background();
+        scan.emplace_back(9.51f, y, .355f);
+        return scan;
+      };
+    if (!survives(pair) || !survives(*sampled) || !survives(beam(0)) ||
+      !survives(beam(.0008f)) || survives(beam(.0395f)))
+    {
+      std::cerr << "Measured rays and boundary clearance regression\n";
       return EXIT_FAILURE;
     }
   }

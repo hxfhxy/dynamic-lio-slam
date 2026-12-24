@@ -47,9 +47,13 @@ PointCloud2 + IMU
 
 `dynamic_point_filter`（核心类 `StaticDynamicFilter`）在前端写入局部子图和归档关键帧前剔除已知运动目标：通过历史体素与当前激光射线自由空间穿透提取种子，执行二维网格聚类与多帧速度跟踪，确认移动目标后向前端发布 `/dynamic_clusters` 包络框及 `/dynamic_points`、`/static_points`（可选三维过滤和二维静态 `/static_scan`）。
 
+同一帧内，静态占用优先于自由空间证据，每个体素只更新一次。常用参数下，节点用局部数组标记已访问的体素。超出窗口的点或大于 8 MiB 的窗口改用哈希集合。
+
+节点按点云时间戳查询 TF，最多缓存 16 帧。等待超时、队列溢出或时间戳为零时，原始点云直通 `/static_points`，同时发布空的动态点云和聚类。退出日志 `[Dynamic TF summary]` 中的 `matched / skipped / pending` 分别表示匹配、跳过判定和仍在等待的帧数。
+
 ### 后端建图、闭环与重定位（`my_nav2_mapping`）
 
-- **自适应有限回波清障（`VoxelMap`）**：独立清障库已抽离至 [dynamic-voxel-mapping](https://github.com/hxfhxy/dynamic-voxel-mapping)。默认启用 `AdaptiveFiniteReturns`（有效命中封顶 `cap=5`），仅依据后续真实激光回波提供的自由空间穿透证据清理历史动态体素，对持久体素与近地体素追加精确射线-AABB 相交复验，避免单次穿透误删静态立面并保留局部地面。
+- **自适应有限回波清障（`VoxelMap`）**：独立清障库已抽离至 [dynamic-voxel-mapping](https://github.com/hxfhxy/dynamic-voxel-mapping)。默认启用 `AdaptiveFiniteReturns`（有效命中封顶 `cap=5`），建图关键帧降采样时，从每个体素选取最靠近质心的输入点，避免把两束激光的均值当成一束新射线。后端先检查角度邻域内的有限回波。对累计命中至少 4 帧或靠近地面的体素，还要确认射线穿过体素内部，每个面内缩边长的 2%（5 cm 体素对应 1 mm）。配准用的降采样方式保持原样。
 - **回环检测与 SE(3) 位姿图优化**：`LoopClosureDetector` 按关键帧间隔、累计里程与 XY 半径召回候选，利用 Scan Context 估计相似度与偏航初值，再用局部子图 `small_gicp` 验证内点率与 RMSE；`PoseGraphOptimizer` 使用基于 SE(3) 右扰动的 `Eigen::SimplicialLDLT` + Levenberg-Marquardt + Huber 核优化全 6-DoF 轨迹，通过验收后按优化位姿重放关键帧重建全局体素地图并更新 `map -> odom`。
 - **只读全局定位（`MapLocalizer`）**：加载历史归档目录、快照目录或独立 `.pcd` 地图进入只读重定位模式，冻结建图与在线回环；在 `searching -> verifying -> tracking / degraded` 状态机下输出 `/localization/pose` 并持续刷新 `map -> odom`。
 
@@ -149,6 +153,17 @@ python3 -m pip install --user rosbags
 ./convert_bag.sh /path/to/door_02.bag bags/door_02_ros2
 ```
 
+`convert_bag.sh` 只处理 M2DGR 的话题。Hilti 与 GEODE 示例使用事先转换的 ROS 2 包，仓库未附这两种原始格式的转换器。自行转包时，保留同一时钟下的传感器时间戳，按下表写出 `sensor_msgs/msg/PointCloud2` 和 `sensor_msgs/msg/Imu`。点云保留 `x/y/z`，`time` 用 FLOAT32 表示相对 `header.stamp` 的有符号秒数。
+
+| 预设 | 点云话题与 frame_id | IMU 话题与 frame_id | 本次回放包的时间约定 |
+|---|---|---|---|
+| Hilti | `/hesai/pandar` · `PandarXT-32` | `/alphasense/imu` · `imu_sensor_frame` | 帧头为扫描起点，`time = 点的绝对时间 − 帧头时间`，约 0 到 0.10 s |
+| GEODE Gamma | `/livox/lidar` · `livox_frame` | `/imu/data` · `imu_link` | 帧头为扫描终点，`time` 约 −0.10 到 0 s |
+
+如果输入是 Livox 自定义消息，且 `timebase` 和 `offset_time` 都以纳秒计，可用 `timebase + max(offset_time)` 作为帧头，把每点的偏移先转成有符号数，再计算 `(offset_time − max(offset_time)) × 1e-9`。仅修改话题名无法完成消息类型转换。
+
+合成测试包生成器在临时目录完成写入后再移动到目标路径，拒绝覆盖已有 bag 目录和内容不同的真值文件。重新生成请使用新路径，真值文件置于 bag 目录外。旧包若按 0.60 m 的 IMU 高度生成，需用当前 0.72 m 外参重新生成。
+
 ### 坐标契约与传感器外参
 
 所有节点通过静态 TF 树 `base_footprint -> imu_frame -> lidar_frame` 统一坐标契约，不能混用前端外参与全局校正：
@@ -156,7 +171,7 @@ python3 -m pip install --user rosbags
 - 前端里程计 `lio_frontend` 发布 `odom -> base_footprint`；只有 `cloud_mapper` 发布 `map -> odom`（建图模式下为位姿图优化增量，定位模式下为实时 `T_map_lidar · T_odom_lidar⁻¹`）。
 - 建图归档与后端位姿图均直接记录雷达传感器系位姿（`T_mapping_lidar`），真值评测器 `m2dgr_gt_eval.py` 按数据集约定换算杆臂后再执行固定尺度 SE(3) 对齐。
 
-各数据集预设外参如下（定义在 [m2dgr_replay.launch.py](src/my_m2dgr_bringup/launch/m2dgr_replay.launch.py)）：
+[extrinsics.yaml](src/my_m2dgr_bringup/config/extrinsics.yaml) 统一保存静态 TF、合成包和轨迹导出使用的外参，顺序为 `x y z qx qy qz qw`。自定义 `config_dir` 也需要包含该文件。关键帧导出使用 `T_world_base = T_world_lidar · inverse(T_base_lidar)`，同时转换位置和姿态。
 
 | 数据集预设 | 触发目录规则 | `points_topic` / `imu_topic` | `base_footprint -> imu` | `imu -> lidar` |
 |---|---|---|---|---|
@@ -164,7 +179,7 @@ python3 -m pip install --user rosbags
 | `hilti` | `hilti*` / `exp*` | `/hesai/pandar` · `/alphasense/imu` | `[0, 0, 0]` m, q `[0.7071068, -0.7071068, 0, 0]` | `[-0.001, -0.00855, 0.055]` m, q `[0.7071068, -0.7071068, 0, 0]` |
 | `geode_gamma` | 含 `gamma` 或 `geode*` / `shield_tunnel*` | `/livox/lidar` · `/imu/data` | `[0, 0, 0]` m | `[0.049258, -0.012500, 0.026946]` m, q `[-0.0127157, 0.0010479, -0.0137474, 0.9998241]` |
 
-> Hilti 2022 官方 IMU 朝下安装；通过 `base_footprint -> imu` 纯旋转将底盘 `+Z` 摆正朝上，同时零平移使 `base_footprint` 原点与官方 IMU 真值原点精确重合。
+> Hilti 2022 官方 IMU 朝下安装；通过 `base_footprint -> imu` 纯旋转将底盘 `+Z` 摆正朝上，同时零平移使 `base_footprint` 原点与官方 IMU 真值原点重合。显示真值轨迹时，保留重力方向，按首次匹配的底盘姿态、IMU 外参和真值姿态确定航向与平移。独立计算 ATE 时仍采用固定尺度 SE(3) 对齐。
 
 ## 配置
 
@@ -201,6 +216,7 @@ python3 -m pip install --user rosbags
 
 | 参数 | M2DGR 默认值 | 说明 |
 |---|---:|---|
+| `tf_wait_timeout` | `0.06` | 等待同时间戳 TF 的最长墙钟时间（秒）。Hilti 采用 `0.30`，给帧尾 IMU 和里程计计算留出时间 |
 | `voxel_xy` / `voxel_z` | `0.16` / `0.25` | 动态点筛选体素尺寸（m） |
 | `min_range` / `max_range` / `free_ray_max_range` | `0.60` / `8.0` / `12.0` | 聚类与自由射线检测有效距离（m） |
 | `min_free_count` / `track_confirm_frames` | `5` / `3` | 自由空间穿透确认次数与多帧跟踪确认阈值 |
@@ -260,19 +276,23 @@ RViz2 固定坐标系为 `map`（配置文件 [m2dgr_3d.rviz](src/my_m2dgr_bring
 
 序列时长 `74.01 s`（740 帧 PandarXT-32 + 29,539 条 400 Hz IMU，官方 6-DoF GT 总长 `37.80 m`，含 `3.8 m` 上下楼高差）：
 
-| 评估范围 | 匹配帧数 / 总里程 | SE(3) ATE RMSE | XY RMSE | Z RMSE | 最大误差 | 全局垂向倾角漂移 |
-|---|---|---:|---:|---:|---:|---:|
-| 开环前端 `/odom` | `679/729` · `38.00 m` | **`0.044 m`** | `0.020 m` | `0.040 m` | `0.156 m` | `1.97°` |
-| 闭环关键帧轨迹 | 同关键帧 | **`0.037 m`** | — | — | — | 0 拒帧 |
+| 评估范围 | 匹配帧数 / 总帧数 | SE(3) ATE RMSE | XY RMSE | Z RMSE | 最大误差 |
+|---|---:|---:|---:|---:|---:|
+| 开环前端 `/odom` | 679 / 729 | **0.0401 m** | 0.0177 m | 0.0360 m | 0.1593 m |
+| 后端关键帧 | 124 / 142 | **0.0354 m** | 0.0175 m | 0.0308 m | 0.1380 m |
+
+740 帧扫描中，729 帧匹配到对应时间的 TF，11 帧跳过动态判定。相同关键帧在优化前后的误差均为 0.0354 m。全频与关键帧统计的采样范围不同。
 
 ### 2. M2DGR `gate_01`（校园广场闭环与历史定位）
 
-序列时长 `172.5 s`（1,722 帧 VLP-32C + 24,545 条 150 Hz IMU，自动叠加 `gate_01_ieskf.yaml`，`1.0x` 回放，1,711 个共同雷达时间戳）：
+原速回放 172.5 s，使用 `gate_01_ieskf.yaml`。动态过滤节点接收 1,722 帧，1,718 帧匹配对应时刻的 TF，4 帧跳过动态判定。11 条回环，310 个关键帧全部归档，最终地图 1,168,097 点。
 
-| 真值参考点假设 | 3D ATE RMSE | 最大误差 | 1 s 位置增量 RMSE | 备注 |
-|---|---:|---:|---:|---|
-| GNSS 天线原点（`gnss_antenna`） | **`8.64 cm`** | — | `9.16 cm` | 11 条回环，310 关键帧闭环前后 `9.034 cm -> 8.815 cm`（P95 `14.241 -> 13.458 cm`） |
-| Xsens 原点（`xsens_imu`） | `28.76 cm` | `46.80 cm` | `9.16 cm` | 296 帧归档从 `start_offset:=60` 仅 `0.50 s` 即完成只读重定位收敛 |
+| RTK 真值参考点假设 | 全频里程计三维 ATE RMSE | 全频最大误差 | 同一批 310 个关键帧优化前 → 优化后 |
+|---|---:|---:|---:|
+| GNSS 天线原点（`gnss_antenna`） | **8.63 cm** | 31.05 cm | 9.03 cm → 8.81 cm |
+| Xsens 原点（`xsens_imu`） | 28.71 cm | 46.82 cm | 29.52 cm → 29.34 cm |
+
+两行使用同一条轨迹，仅切换评测时的参考点假设。默认配置仍为 `xsens_imu`。复现第一行可运行 `./run_m2dgr.sh bags/gate_01_ros2 rtk_reference:=gnss_antenna rviz:=false`。此前的只读重定位实验使用 296 帧历史归档，从 `start_offset:=60` 切入后约 0.50 s 收敛，本次未复测只读定位。
 
 ### 3. M2DGR `door_02`（建筑入口坡道与动态清障）
 
@@ -281,20 +301,24 @@ RViz2 固定坐标系为 `map`（配置文件 [m2dgr_3d.rviz](src/my_m2dgr_bring
 </p>
 
 <details>
-<summary>展开 door_02 轨迹图与清障同输入对照数据</summary>
+<summary>展开 door_02 轨迹、误差与历史清障对照</summary>
 
 <p align="center">
   <img src="results/door_02_trajectory.png" width="92%" alt="door_02 估计轨迹与误差曲线" />
 </p>
 
-- **里程计精度**：1,259 个共同雷达时间戳评测中，IESKF 3D ATE RMSE 为 `7.57 cm`（垂向高度误差仅 `0.68 cm`）。
-- **后端清障对比**：固定 146 帧未过滤点云与位姿（0.05 m 体素），默认 `AdaptiveFiniteReturns (cap=5)` 将全图疑似残影从 `5,067` 降至 `1,026`（`-79.8%`）、门口残影降至 `127`，静态结构覆盖率维持 `97.66%` / `99.43%`，峰值内存 `195 MB`（完整对比见 [dynamic-voxel-mapping](https://github.com/hxfhxy/dynamic-voxel-mapping)）。
+- 本次原速回放使用去畸变 IESKF、动态过滤和 5 cm 清障。1,260 个里程计时间戳与 Leica 棱镜真值匹配，三维 ATE RMSE 为 **7.61 cm**，Z 轴 RMSE 为 **0.92 cm**。143 个关键帧生成 662,783 个地图点。详见[指标](results/door_02_metrics.json)和[逐帧误差](results/door_02_position_errors.csv)。
+- 相同数据修复前的三维和 Z 轴 RMSE 分别为 7.61 cm、0.69 cm。关键帧数从 146 变为 143，地图总点数变化不能直接用来衡量清障效果。
+- 固定新版 143 个关键帧及其位姿，仅切换后端求交规则。新规则多保留 157 个体素，其中 96 个在至少 4 帧里有 5 cm 以内的回波。真实场景缺少逐点动静标签，无法直接确定全部 157 个体素的类别。
+- **历史后端清障对比（旧版采样与求交规则）**：固定 146 帧未过滤点云与位姿（0.05 m 体素），默认 `AdaptiveFiniteReturns (cap=5)` 将全图疑似残影从 `5,067` 降至 `1,026`（`-79.8%`）、门口残影降至 `127`，静态结构覆盖率维持 `97.66%` / `99.43%`，峰值内存 `195 MB`（完整对比见 [dynamic-voxel-mapping](https://github.com/hxfhxy/dynamic-voxel-mapping)）。
 
 </details>
 
 ### 4. GEODE `Shield_tunnel3_gamma`（盾构隧道极限退化压力测试）
 
-序列时长 `338.9 s`（3,389 帧 Livox AVIA + 33,886 条 100 Hz Xsens MTi-30 IMU，往返总长 `~504 m` 的单管盾构隧道，严重纵向几何退化）：
+本次复测覆盖开头 31.7 s 的里程计输出。76 个关键帧换算后的底盘位置和姿态与同时间戳 `/odom` 一致（TUM 输出精度下）。这项检查验证了旋转外参的应用，未评估全程退化。
+
+下表为历史全程测试。序列时长 `338.9 s`（3,389 帧 Livox AVIA + 33,886 条 100 Hz Xsens MTi-30 IMU，往返总长 `~504 m` 的单管盾构隧道，严重纵向几何退化）：
 
 | 测试区段 | 轨迹长度（真值 / 估计） | SE(3) ATE RMSE | 横向误差 | 垂向 Z 误差 | 说明 |
 |---|---:|---:|---:|---:|---|
@@ -322,7 +346,7 @@ colcon test-result --verbose
 │   ├── my_nav2_frontend/                 # lio_frontend、LioFilter、PlaneMatcher、KeyframeSubmap
 │   ├── my_nav2_costmap/                  # StaticDynamicFilter、dynamic_point_filter_node
 │   ├── my_nav2_mapping/                  # cloud_mapper、LoopClosureDetector、PoseGraphOptimizer、MapLocalizer、dynamic_voxel_mapping
-│   └── my_m2dgr_bringup/                 # m2dgr_replay.launch.py、M2DGR/Hilti/GEODE 预设 YAML、RViz、转包与评测脚本
+│   └── my_m2dgr_bringup/                 # m2dgr_replay.launch.py、extrinsics.yaml、M2DGR/Hilti/GEODE 预设 YAML、RViz、转包与评测脚本
 ├── gt/                                   # 自带合成测试真值（实车真值本地存放不入库）
 ├── bags/ / maps/                         # 本地 bag 与地图归档（不入库）
 └── results/                              # 示例可视化预览与离线评测输出
@@ -332,7 +356,8 @@ colcon test-result --verbose
 
 - 仅支持带 IMU 的离线 rosbag 回放；在极端纵向几何退化（如百米级无特征直线隧道持续掉头）且无外部速度/轮速观测时，IESKF 的纵向加速度零偏 `ba` 与俯仰角存在耦合不可观，长时间后可能出现尺度漂移。
 - 回环候选按 XY 欧氏距离半径召回，当水平漂移超过 `loop_search_radius_xy` 或重访视角遮挡较大时可能漏检。
-- `AdaptiveFiniteReturns` 面向 360° 机械旋转雷达设计，对半静态障碍（`cap=5`）可稳定在离开后第 6 次精确穿透清除；窄视场非重复扫描固态雷达（如 Livox AVIA）需关闭该开关，且对全程不动物体或后方无回波区域无法事后清除。
+- `AdaptiveFiniteReturns` 面向 360° 机械旋转雷达。累计命中至少 5 帧的体素需要 6 个关键帧提供有效穿透证据，漏扫保留计数，重新命中清零。缺乏后续观测或有效背景回波时仍会有残影。GEODE 的 Livox 预设关闭了后端清障。
+- 旧归档中已经平均过的坐标无法还原为实测点，验证新采样策略需要从原始 bag 重新建图。
 
 ## 第三方库与致谢
 

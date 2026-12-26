@@ -452,6 +452,79 @@ class LioOdometryTest(unittest.TestCase):
         finally:
             self._teardown(ctx)
 
+    def test_degenerate_corridor_complementary_intensity(self):
+        ctx = self._launch_harness(
+            extra_params=[
+                '-p', 'deskew_points:=false',
+                '-p', 'min_registration_height:=-0.5',
+                '-p', 'voxel_leaf:=0.15',
+                '-p', 'submap_voxel_leaf:=0.15',
+                '-p', 'lio_enable_complementary_intensity:=true',
+            ],
+            with_ceiling=False,
+        )
+        try:
+            self._wait_for(ctx, lambda: ctx['publisher'].get_subscription_count() > 0)
+            self._wait_for(ctx, lambda: ctx['imu_pub'].get_subscription_count() > 0)
+            ctx['broadcaster'].sendTransform(ctx['static'])
+
+            # Smooth 4-wall corridor parallel to X (geometrically degenerate along X)
+            # with periodic Lambertian wall reflectivity stripes along X.
+            pts = []
+            intensities = []
+            for x in np.linspace(-4.0, 4.0, 41):
+                inten = 30.0 + 25.0 * math.sin(2.0 * math.pi * x / 1.6)
+                for y in np.linspace(-2.0, 2.0, 21):
+                    for z in (0.0, 2.4):
+                        pts.append((x, y, z, 1.0))
+                        intensities.append(inten)
+                for z in np.linspace(0.2, 2.2, 11):
+                    for y in (-2.0, 2.0):
+                        pts.append((x, y, z, 1.0))
+                        intensities.append(inten)
+            corridor = np.asarray(pts, dtype=np.float64)
+            corridor_i = np.asarray(intensities, dtype=np.float32)
+
+            def make_corridor_cloud(stamp_ns, base):
+                xyz = (np.linalg.inv(base @ ctx['extrinsic']) @ corridor.T).T[:, :3]
+                header = Header(frame_id='test_laser')
+                header.stamp.sec, header.stamp.nanosec = divmod(stamp_ns, 10**9)
+                fields = [
+                    PointField(name=name, offset=i * 4, datatype=PointField.FLOAT32, count=1)
+                    for i, name in enumerate(('x', 'y', 'z', 'intensity'))
+                ]
+                return point_cloud2.create_cloud(
+                    header, fields, np.column_stack((xyz, corridor_i)).astype(np.float32).tolist())
+
+            t0 = 10 * 10**9
+
+            def send_imu_range(start_k, end_k):
+                for k in range(start_k, end_k):
+                    msg = Imu()
+                    msg.header.frame_id = 'base_footprint'
+                    ns = t0 + k * 10_000_000
+                    msg.header.stamp.sec, msg.header.stamp.nanosec = divmod(ns, 10**9)
+                    msg.linear_acceleration.z = 9.81
+                    ctx['imu_pub'].publish(msg)
+
+            self._spin_for(ctx, 0.2)
+            send_imu_range(-30, 2)
+            ctx['publisher'].publish(make_corridor_cloud(t0, pose(0.0, 0.0, 0.0)))
+            self._wait_for(ctx, lambda: ctx['received'] and ctx['mapping_frames'])
+
+            for step in range(1, 6):
+                stamp = t0 + step * 100_000_000
+                send_imu_range((step - 1) * 10 + 2, step * 10 + 2)
+                ctx['publisher'].publish(make_corridor_cloud(stamp, pose(0.06 * step, 0.0, 0.0)))
+                self._wait_for(ctx, lambda s=stamp: self._stamp_ns(ctx['received'][-1]) == s)
+
+            final_pos = ctx['received'][-1].pose.pose.position
+            self.assertAlmostEqual(final_pos.x, 0.30, delta=0.05)
+            self.assertAlmostEqual(final_pos.y, 0.0, delta=0.02)
+            self.assertAlmostEqual(final_pos.z, 0.0, delta=0.02)
+        finally:
+            self._teardown(ctx)
+
 
 if __name__ == '__main__':
     unittest.main()

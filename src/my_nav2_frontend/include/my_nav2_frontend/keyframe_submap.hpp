@@ -16,7 +16,7 @@ namespace my_nav2_frontend
 class KeyframeSubmap
 {
 public:
-  using Cloud = pcl::PointCloud<pcl::PointXYZ>;
+  using Cloud = pcl::PointCloud<pcl::PointXYZI>;
   struct Config
   {
     double translation{0.4};
@@ -32,12 +32,14 @@ public:
     Cloud::ConstPtr cloud;
     Eigen::Isometry3d pose;
     int64_t stamp_ns;
+    bool has_intensity{true};
   };
 
   explicit KeyframeSubmap(const Config & config);
   bool needsKeyframe(const Eigen::Isometry3d & pose, int64_t stamp_ns) const;
   bool addIfNeeded(
-    const Cloud::ConstPtr & cloud, const Eigen::Isometry3d & pose, int64_t stamp_ns);
+    const Cloud::ConstPtr & cloud, const Eigen::Isometry3d & pose, int64_t stamp_ns,
+    bool has_intensity = true);
   Cloud::ConstPtr target(const Eigen::Vector3d & position);
   const std::deque<Keyframe> & keyframes() const {return keyframes_;}
   const std::vector<uint64_t> & selectedIds() const {return selected_ids_;}

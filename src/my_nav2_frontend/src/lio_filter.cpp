@@ -1,9 +1,11 @@
 #include "my_nav2_frontend/lio_filter.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <stdexcept>
 #include <Eigen/Cholesky>
+#include <Eigen/Eigenvalues>
 
 namespace my_nav2_frontend
 {
@@ -68,6 +70,15 @@ MidpointStep integrateNominal(
   state.ns = b.ns;
   return {dt, phi, force, half, mid, rotation};
 }
+
+Mat3 translationSchur(const Mat6 & H)
+{
+  const Mat3 Hpp = H.topLeftCorner<3, 3>();
+  const Mat3 Hpr = H.topRightCorner<3, 3>();
+  const Mat3 Hrr = H.bottomRightCorner<3, 3>() + Mat3::Identity() * 1e-9;
+  Mat3 S = Hpp - Hpr * Hrr.ldlt().solve(Hpr.transpose());
+  return 0.5 * (S + S.transpose());
+}
 }  // namespace
 
 LioFilter::LioFilter(const LioConfig & config) : config_(config)
@@ -89,6 +100,22 @@ LioFilter::LioFilter(const LioConfig & config) : config_(config)
   }
   if (config.plane_max_eigen_ratio > 1.0) {
     throw std::invalid_argument("IESKF plane eigenvalue ratio must not exceed one");
+  }
+  for (double x : {config.intensity_highpass_cell_size, config.intensity_sigma,
+    config.intensity_min_grad, config.intensity_max_grad, config.intensity_max_residual,
+    config.intensity_comp_thresh, config.intensity_max_stiffness_ratio})
+  {
+    if (!std::isfinite(x) || x <= 0) {
+      throw std::invalid_argument("IESKF complementary intensity parameters must be positive");
+    }
+  }
+  if (!std::isfinite(config.intensity_min_r2) || config.intensity_min_r2 < 0.0 ||
+    config.intensity_min_r2 >= 1.0 ||
+    config.intensity_max_grad < config.intensity_min_grad ||
+    config.intensity_comp_thresh > 1.0 ||
+    !std::isfinite(config.intensity_weight_scale) || config.intensity_weight_scale < 0.0)
+  {
+    throw std::invalid_argument("Invalid IESKF complementary intensity bounds");
   }
 }
 
@@ -351,7 +378,26 @@ void PlaneSystem::add(
   ++count;
 }
 
+void PlaneSystem::addPhotometric(
+  const Vec3 & point_imu, const Pose & world_imu,
+  const Vec3 & grad_world, double residual, double weight)
+{
+  Vec6 h;
+  h << grad_world, point_imu.cross(world_imu.linear().transpose() * grad_world);
+  information.noalias() += (weight * h) * h.transpose();
+  gradient.noalias() += (weight * residual) * h;
+  squared_error += residual * residual;
+  ++count;
+}
+
 bool LioFilter::update(const std::function<PlaneSystem(const Pose &)> & linearize)
+{
+  return update([&](const Pose & pose) {
+      return LinearizedStep{linearize(pose), PlaneSystem{}};
+    });
+}
+
+bool LioFilter::update(const std::function<LinearizedStep(const Pose &)> & linearize)
 {
   // All iterations use the SAME predicted prior. Only the final linearization
   // contributes information to the posterior, even when correspondences change.
@@ -361,17 +407,74 @@ bool LioFilter::update(const std::function<PlaneSystem(const Pose &)> & lineariz
   const Mat15 prior_info = solver.solve(Mat15::Identity());
   Eigen::Matrix<double, 15, 1> dx = Eigen::Matrix<double, 15, 1>::Zero();
   Pose pose = prior.pose;
+  double geom_ratio = 1.0;
+  double total_ratio = 1.0;
   for (int iter = 0; iter < config_.iterations; ++iter) {
-    last_planes_ = linearize(pose);
+    const LinearizedStep step_obs = linearize(pose);
+    last_planes_ = step_obs.geom;
+    last_photo_ = step_obs.photo;
     if (last_planes_.count < config_.min_planes || !last_planes_.information.allFinite() ||
       !last_planes_.gradient.allFinite()) {return false;}
+
+    Mat6 H_comb = last_planes_.information;
+    Vec6 g_comb = last_planes_.gradient;
+    const Mat3 S_geom = translationSchur(last_planes_.information);
+    Eigen::SelfAdjointEigenSolver<Mat3> eig(S_geom);
+    if (eig.info() == Eigen::Success && eig.eigenvalues()[2] > 1e-12) {
+      const auto & ev = eig.eigenvalues();
+      geom_ratio = std::max(0.0, ev[0]) / ev[2];
+      total_ratio = geom_ratio;
+      if (config_.enable_complementary_intensity && config_.intensity_weight_scale > 0.0 &&
+        last_photo_.count > 0 && last_photo_.information.allFinite() &&
+        last_photo_.gradient.allFinite())
+      {
+        // Separate orthonormal subspace projection (P^2 = P) from scalar confidence
+        // weights (alpha = (1 - r/thresh)^2) via nested-subspace Abel summation.
+        // Because ev[0] <= ev[1] <= ev[2], alpha[0] >= alpha[1] >= alpha[2] = 0.
+        // Applying the same scalar weight to both P H P and P g guarantees symmetric
+        // PSD information and oscillation-free Gauss-Newton convergence for every alpha.
+        const double thresh = config_.intensity_comp_thresh;
+        std::array<double, 2> alpha{0.0, 0.0};
+        for (int m = 0; m < 2; ++m) {
+          const double r = std::max(0.0, ev[m]) / ev[2];
+          if (r < thresh) {
+            const double u = 1.0 - r / thresh;
+            alpha[m] = u * u;
+          }
+        }
+        const double w1 = config_.intensity_weight_scale * std::max(0.0, alpha[0] - alpha[1]);
+        const double w2 = config_.intensity_weight_scale * alpha[1];
+        if (w1 > 1e-9 || w2 > 1e-9) {
+          const Vec3 v0 = eig.eigenvectors().col(0);
+          const Mat3 P1 = v0 * v0.transpose();
+          const Mat3 Hpp_photo = last_photo_.information.topLeftCorner<3, 3>();
+          const Vec3 gp_photo = last_photo_.gradient.head<3>();
+          if (w1 > 1e-9) {
+            H_comb.topLeftCorner<3, 3>().noalias() += w1 * (P1 * Hpp_photo * P1);
+            g_comb.head<3>().noalias() += w1 * (P1 * gp_photo);
+          }
+          if (w2 > 1e-9) {
+            const Vec3 v1 = eig.eigenvectors().col(1);
+            const Mat3 P2 = P1 + v1 * v1.transpose();
+            H_comb.topLeftCorner<3, 3>().noalias() += w2 * (P2 * Hpp_photo * P2);
+            g_comb.head<3>().noalias() += w2 * (P2 * gp_photo);
+          }
+          const Mat3 S_tot = translationSchur(H_comb);
+          Eigen::SelfAdjointEigenSolver<Mat3> teig(S_tot);
+          if (teig.info() == Eigen::Success && teig.eigenvalues()[2] > 1e-12) {
+            total_ratio = std::max(0.0, teig.eigenvalues()[0]) / teig.eigenvalues()[2];
+          }
+        }
+      }
+    }
+
     // Pull the local Jacobian back to the tangent chart of the prior.
     Mat6 J = Mat6::Identity();
     J.bottomRightCorner<3,3>() = rightJacobian(dx.segment<3>(3));
     Mat15 info = prior_info;
-    info.topLeftCorner<6,6>() += J.transpose() * last_planes_.information * J;
+    info.topLeftCorner<6,6>() += J.transpose() * H_comb * J;
     Eigen::Matrix<double, 15, 1> rhs = -prior_info * dx;
-    rhs.head<6>() -= J.transpose() * last_planes_.gradient;
+    rhs.head<6>() -= J.transpose() * g_comb;
     solver.compute(info);
     if (solver.info() != Eigen::Success || solver.vectorD().minCoeff() <= 0) {return false;}
     const Eigen::Matrix<double, 15, 1> step = solver.solve(rhs);
@@ -390,6 +493,8 @@ bool LioFilter::update(const std::function<PlaneSystem(const Pose &)> & lineariz
   trial_.bg += dx.segment<3>(9);
   trial_.ba += dx.tail<3>();
   trial_.covariance = (posterior + posterior.transpose()) * 0.5;
+  last_geom_ratio_ = geom_ratio;
+  last_total_ratio_ = total_ratio;
   return true;
 }
 

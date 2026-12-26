@@ -46,6 +46,17 @@ struct LioConfig
   double plane_max_eigen_ratio{0.10};
   double plane_max_normal_variance{0.0036};
   double plane_max_leverage{4.0};
+  // Lambertian 3D tangent-plane complementary intensity-gradient constraints.
+  bool enable_complementary_intensity{true};
+  double intensity_highpass_cell_size{0.75};
+  double intensity_sigma{0.25};
+  double intensity_min_r2{0.50};
+  double intensity_min_grad{0.35};
+  double intensity_max_grad{8.0};
+  double intensity_max_residual{1.0};
+  double intensity_comp_thresh{0.06};
+  double intensity_weight_scale{1.0};
+  double intensity_max_stiffness_ratio{0.25};
 };
 
 struct InertialState
@@ -67,6 +78,14 @@ struct PlaneSystem
   int count{0};
   void add(const Vec3 & point_imu, const Pose & world_imu, const Vec3 & normal,
     const Vec3 & center, double weight);
+  void addPhotometric(const Vec3 & point_imu, const Pose & world_imu,
+    const Vec3 & grad_world, double residual, double weight);
+};
+
+struct LinearizedStep
+{
+  PlaneSystem geom;
+  PlaneSystem photo;
 };
 
 struct BodyEstimate
@@ -89,6 +108,7 @@ public:
   // reference. Requires measured IMU samples bracketing both ends.
   bool prepareDeskew(int64_t begin_ns, int64_t end_ns);
   bool update(const std::function<PlaneSystem(const Pose &)> & linearize);
+  bool update(const std::function<LinearizedStep(const Pose &)> & linearize);
   void commit();
   Pose lidarPose() const {return trial_.pose * imu_lidar_;}
   std::optional<Pose> relativeLidarPose(int64_t point_ns) const;
@@ -96,6 +116,9 @@ public:
   const InertialState & state() const {return accepted_;}
   const Vec3 & gravity() const {return gravity_;}
   const PlaneSystem & lastPlanes() const {return last_planes_;}
+  const PlaneSystem & lastPhoto() const {return last_photo_;}
+  double lastGeomRatio() const {return last_geom_ratio_;}
+  double lastTotalRatio() const {return last_total_ratio_;}
   bool initialized() const {return initialized_;}
 
 private:
@@ -114,6 +137,9 @@ private:
   Pose inv_ref_lidar_{Pose::Identity()};
   bool deskew_ready_{false};
   PlaneSystem last_planes_;
+  PlaneSystem last_photo_;
+  double last_geom_ratio_{1.0};
+  double last_total_ratio_{1.0};
   Vec3 rate_{Vec3::Zero()};
   double sample_dt_{0.01};
 };

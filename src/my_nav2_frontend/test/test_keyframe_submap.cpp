@@ -20,7 +20,12 @@ Eigen::Isometry3d pose(double x, double yaw = 0.0)
 Submap::Cloud::ConstPtr cloud()
 {
   auto points = std::make_shared<Submap::Cloud>();
-  points->push_back(pcl::PointXYZ(1.0f, 0.0f, 0.5f));
+  pcl::PointXYZI pt;
+  pt.x = 1.0f;
+  pt.y = 0.0f;
+  pt.z = 0.5f;
+  pt.intensity = 10.0f;
+  points->push_back(pt);
   return points;
 }
 }  // namespace
@@ -117,4 +122,70 @@ TEST(KeyframeSubmap, InvalidFramesAndParametersDoNotChangeHistory)
   config = Submap::Config{};
   config.voxel_leaf = std::numeric_limits<double>::quiet_NaN();
   EXPECT_THROW(Submap invalid(config), std::invalid_argument);
+}
+
+TEST(KeyframeSubmap, MissingIntensityKeyframeDoesNotCorruptValidSubmapTexture)
+{
+  Submap submap(Submap::Config{});
+  auto kf0 = std::make_shared<Submap::Cloud>();
+  pcl::PointXYZI p0;
+  p0.x = 1.0f; p0.y = 0.0f; p0.z = 0.5f; p0.intensity = 1.5f;
+  kf0->push_back(p0);
+
+  auto kf1 = std::make_shared<Submap::Cloud>();
+  pcl::PointXYZI p1a, p1b;
+  p1a.x = 0.0f; p1a.y = 0.0f; p1a.z = 0.5f; p1a.intensity = 0.0f;
+  p1b.x = 2.0f; p1b.y = 0.0f; p1b.z = 0.5f; p1b.intensity = 0.0f;
+  kf1->push_back(p1a);
+  kf1->push_back(p1b);
+
+  ASSERT_TRUE(submap.addIfNeeded(kf0, pose(0.0), 1, true));
+  ASSERT_TRUE(submap.addIfNeeded(kf1, pose(1.0), 2, false));
+  const auto target = submap.target(Eigen::Vector3d::Zero());
+  ASSERT_EQ(target->size(), 2u);
+  bool found_shared = false;
+  bool found_only_missing = false;
+  for (const auto & pt : *target) {
+    if (std::abs(pt.x - 1.0f) < 1e-4f) {
+      found_shared = true;
+      EXPECT_NEAR(pt.intensity, 1.5f, 1e-5f);
+    } else if (std::abs(pt.x - 3.0f) < 1e-4f) {
+      found_only_missing = true;
+      EXPECT_TRUE(std::isnan(pt.intensity));
+    }
+  }
+  EXPECT_TRUE(found_shared);
+  EXPECT_TRUE(found_only_missing);
+}
+
+TEST(KeyframeSubmap, PerPointNanIntensityDoesNotPoisonValidVoxelNeighbors)
+{
+  Submap submap(Submap::Config{});
+  auto kf = std::make_shared<Submap::Cloud>();
+  pcl::PointXYZI p_valid, p_nan_shared, p_nan_alone;
+  p_valid.x = 1.01f; p_valid.y = 0.01f; p_valid.z = 0.50f; p_valid.intensity = 1.8f;
+  p_nan_shared.x = 1.05f; p_nan_shared.y = 0.02f; p_nan_shared.z = 0.50f;
+  p_nan_shared.intensity = std::numeric_limits<float>::quiet_NaN();
+  p_nan_alone.x = 3.00f; p_nan_alone.y = 0.00f; p_nan_alone.z = 0.50f;
+  p_nan_alone.intensity = std::numeric_limits<float>::quiet_NaN();
+  kf->push_back(p_valid);
+  kf->push_back(p_nan_shared);
+  kf->push_back(p_nan_alone);
+
+  ASSERT_TRUE(submap.addIfNeeded(kf, pose(0.0), 1, true));
+  const auto target = submap.target(Eigen::Vector3d::Zero());
+  ASSERT_EQ(target->size(), 2u);
+  bool found_shared = false;
+  bool found_alone = false;
+  for (const auto & pt : *target) {
+    if (std::abs(pt.x - 1.03f) < 1e-3f) {
+      found_shared = true;
+      EXPECT_NEAR(pt.intensity, 1.8f, 1e-5f);
+    } else if (std::abs(pt.x - 3.00f) < 1e-3f) {
+      found_alone = true;
+      EXPECT_TRUE(std::isnan(pt.intensity));
+    }
+  }
+  EXPECT_TRUE(found_shared);
+  EXPECT_TRUE(found_alone);
 }

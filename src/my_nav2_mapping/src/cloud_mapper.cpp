@@ -66,6 +66,31 @@ public:
     loop_cfg.verify_inlier_distance = declare_parameter("loop_verify_inlier_distance", 0.80);
     loop_cfg.min_inlier_ratio = declare_parameter("loop_min_inlier_ratio", 0.62);
     loop_cfg.max_fitness_rmse = declare_parameter("loop_max_fitness_rmse", 0.30);
+    loop_cfg.max_yaw_diff_rad = declare_parameter("loop_max_yaw_diff_rad", loop_cfg.max_yaw_diff_rad);
+    loop_cfg.enable_submap_revisit =
+      declare_parameter("loop_enable_submap_revisit", loop_cfg.enable_submap_revisit);
+    loop_cfg.submap_spatial_radius =
+      declare_parameter("loop_submap_spatial_radius", loop_cfg.submap_spatial_radius);
+    loop_cfg.submap_attempt_stride = static_cast<size_t>(std::max<int64_t>(
+      1, declare_parameter("loop_submap_attempt_stride",
+      static_cast<int64_t>(loop_cfg.submap_attempt_stride))));
+    loop_cfg.degeneracy_ratio_thresh =
+      declare_parameter("loop_degeneracy_ratio_thresh", loop_cfg.degeneracy_ratio_thresh);
+    if (!std::isfinite(loop_cfg.max_yaw_diff_rad) || loop_cfg.max_yaw_diff_rad <= 0.0 ||
+      !std::isfinite(loop_cfg.submap_spatial_radius) || loop_cfg.submap_spatial_radius <= 0.0 ||
+      !std::isfinite(loop_cfg.degeneracy_ratio_thresh) || loop_cfg.degeneracy_ratio_thresh < 0.0 ||
+      loop_cfg.degeneracy_ratio_thresh > 1.0)
+    {
+      throw std::invalid_argument("Invalid loop closure yaw, submap or degeneracy thresholds");
+    }
+    if (enable_loop_closure && loop_cfg.enable_submap_revisit &&
+      loop_cfg.degeneracy_ratio_thresh == 0.0)
+    {
+      RCLCPP_INFO(
+        get_logger(),
+        "loop_degeneracy_ratio_thresh=0 disables degeneracy attenuation; "
+        "submap revisit loops will use isotropic weights and require full 6-DOF convergence");
+    }
 
     PoseGraphOptions pgo_opts;
     pgo_opts.max_iterations = static_cast<int>(declare_parameter("pgo_max_iterations", 25));

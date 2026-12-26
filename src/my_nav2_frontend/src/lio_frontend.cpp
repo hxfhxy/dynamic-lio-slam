@@ -6,11 +6,13 @@
 #include <cmath>
 #include <cstring>
 #include <deque>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -24,7 +26,6 @@
 #include "nav_msgs/msg/odometry.hpp"
 #include "nav_msgs/msg/path.hpp"
 #include "pcl/common/transforms.h"
-#include "pcl/filters/voxel_grid.h"
 #include "pcl/point_cloud.h"
 #include "pcl/point_types.h"
 #include "pcl_conversions/pcl_conversions.h"
@@ -55,18 +56,21 @@ T readPointField(const uint8_t * data, bool big_endian)
   return value;
 }
 
-pcl::PointCloud<pcl::PointXYZ>::Ptr finitePoints(
+using CloudI = my_nav2_frontend::KeyframeSubmap::Cloud;
+
+CloudI::Ptr finitePoints(
   const sensor_msgs::msg::PointCloud2 & msg,
   std::vector<double> * out_rel_times = nullptr, const std::string & time_unit = "auto")
 {
   const size_t total = static_cast<size_t>(msg.width) * static_cast<size_t>(msg.height);
-  auto cloud = std::make_shared<pcl::PointCloud<pcl::PointXYZ>>();
+  auto cloud = std::make_shared<CloudI>();
   cloud->reserve(total);
   if (out_rel_times) {
     out_rel_times->clear();
   }
 
-  int off_x = -1, off_y = -1, off_z = -1, off_time = -1;
+  int off_x = -1, off_y = -1, off_z = -1, off_intensity = -1, off_time = -1;
+  uint8_t intensity_dtype = 0;
   uint8_t time_dtype = 0;
   for (const auto & f : msg.fields) {
     if (f.name == "x" && f.datatype == sensor_msgs::msg::PointField::FLOAT32) {
@@ -75,6 +79,16 @@ pcl::PointCloud<pcl::PointXYZ>::Ptr finitePoints(
       off_y = static_cast<int>(f.offset);
     } else if (f.name == "z" && f.datatype == sensor_msgs::msg::PointField::FLOAT32) {
       off_z = static_cast<int>(f.offset);
+    } else if ((f.name == "intensity" || f.name == "reflectivity") &&
+      (f.datatype == sensor_msgs::msg::PointField::FLOAT32 ||
+      f.datatype == sensor_msgs::msg::PointField::FLOAT64 ||
+      f.datatype == sensor_msgs::msg::PointField::UINT8 ||
+      f.datatype == sensor_msgs::msg::PointField::UINT16 ||
+      f.datatype == sensor_msgs::msg::PointField::UINT32 ||
+      f.datatype == sensor_msgs::msg::PointField::INT32))
+    {
+      off_intensity = static_cast<int>(f.offset);
+      intensity_dtype = f.datatype;
     } else if ((f.name == "time" || f.name == "t" || f.name == "timestamp") &&
       (f.datatype == sensor_msgs::msg::PointField::FLOAT32 ||
       f.datatype == sensor_msgs::msg::PointField::FLOAT64 ||
@@ -97,12 +111,28 @@ pcl::PointCloud<pcl::PointXYZ>::Ptr finitePoints(
     pcl::fromROSMsg(msg, raw);
     for (const auto & point : raw.points) {
       if (std::isfinite(point.x) && std::isfinite(point.y) && std::isfinite(point.z)) {
-        cloud->push_back(point);
+        pcl::PointXYZI pt;
+        pt.x = point.x;
+        pt.y = point.y;
+        pt.z = point.z;
+        pt.intensity = 0.0f;
+        cloud->push_back(pt);
       }
     }
     return cloud;
   }
 
+  size_t intensity_bytes = 0;
+  if (intensity_dtype == sensor_msgs::msg::PointField::UINT8) {
+    intensity_bytes = 1;
+  } else if (intensity_dtype == sensor_msgs::msg::PointField::UINT16) {
+    intensity_bytes = 2;
+  } else if (intensity_dtype == sensor_msgs::msg::PointField::FLOAT64) {
+    intensity_bytes = 8;
+  } else if (off_intensity >= 0) {
+    intensity_bytes = 4;
+  }
+  const bool read_intensity = intensity_bytes > 0 && fits(off_intensity, intensity_bytes);
   const bool read_time = out_rel_times &&
     fits(off_time, time_dtype == sensor_msgs::msg::PointField::FLOAT64 ? 8 : 4);
   // Units apply to the entire field. Per-value heuristics break offsets near zero.
@@ -134,19 +164,92 @@ pcl::PointCloud<pcl::PointXYZ>::Ptr finitePoints(
       if (!std::isfinite(rel_t)) {continue;}
       out_rel_times->push_back(rel_t * scale);
     }
-    cloud->push_back(pcl::PointXYZ(x, y, z));
+    float intensity = std::numeric_limits<float>::quiet_NaN();
+    if (read_intensity) {
+      if (intensity_dtype == sensor_msgs::msg::PointField::FLOAT32) {
+        intensity = readPointField<float>(p + off_intensity, msg.is_bigendian);
+      } else if (intensity_dtype == sensor_msgs::msg::PointField::FLOAT64) {
+        intensity = static_cast<float>(readPointField<double>(p + off_intensity, msg.is_bigendian));
+      } else if (intensity_dtype == sensor_msgs::msg::PointField::UINT8) {
+        intensity = static_cast<float>(readPointField<uint8_t>(p + off_intensity, msg.is_bigendian));
+      } else if (intensity_dtype == sensor_msgs::msg::PointField::UINT16) {
+        intensity = static_cast<float>(readPointField<uint16_t>(p + off_intensity, msg.is_bigendian));
+      } else if (intensity_dtype == sensor_msgs::msg::PointField::UINT32) {
+        intensity = static_cast<float>(readPointField<uint32_t>(p + off_intensity, msg.is_bigendian));
+      } else if (intensity_dtype == sensor_msgs::msg::PointField::INT32) {
+        intensity = static_cast<float>(readPointField<int32_t>(p + off_intensity, msg.is_bigendian));
+      }
+      if (!std::isfinite(intensity)) {
+        intensity = std::numeric_limits<float>::quiet_NaN();
+      }
+    }
+    pcl::PointXYZI pt;
+    pt.x = x;
+    pt.y = y;
+    pt.z = z;
+    pt.intensity = intensity;
+    cloud->push_back(pt);
   }
   return cloud;
 }
 
-pcl::PointCloud<pcl::PointXYZ>::Ptr downsample(
-  const pcl::PointCloud<pcl::PointXYZ>::Ptr & cloud, double leaf)
+CloudI::Ptr downsample(const CloudI::Ptr & cloud, double leaf)
 {
-  auto filtered = std::make_shared<pcl::PointCloud<pcl::PointXYZ>>();
-  pcl::VoxelGrid<pcl::PointXYZ> voxel;
-  voxel.setInputCloud(cloud);
-  voxel.setLeafSize(leaf, leaf, leaf);
-  voxel.filter(*filtered);
+  auto filtered = std::make_shared<CloudI>();
+  if (!cloud || cloud->empty() || !std::isfinite(leaf) || leaf <= 0.0) {return filtered;}
+  struct Key3
+  {
+    int64_t x, y, z;
+    bool operator==(const Key3 & o) const {return x == o.x && y == o.y && z == o.z;}
+  };
+  struct Key3Hash
+  {
+    size_t operator()(const Key3 & k) const
+    {
+      size_t h = std::hash<int64_t>{}(k.x);
+      h ^= std::hash<int64_t>{}(k.y) + 0x9e3779b9 + (h << 6) + (h >> 2);
+      h ^= std::hash<int64_t>{}(k.z) + 0x9e3779b9 + (h << 6) + (h >> 2);
+      return h;
+    }
+  };
+  struct Acc
+  {
+    double x{0.0}, y{0.0}, z{0.0};
+    size_t count{0};
+    double inten_sum{0.0};
+    size_t inten_count{0};
+  };
+  const double inv = 1.0 / leaf;
+  std::unordered_map<Key3, Acc, Key3Hash> grid;
+  grid.reserve(cloud->size() / 2 + 64);
+  for (const auto & p : *cloud) {
+    if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) {continue;}
+    const Key3 k{
+      static_cast<int64_t>(std::floor(p.x * inv)),
+      static_cast<int64_t>(std::floor(p.y * inv)),
+      static_cast<int64_t>(std::floor(p.z * inv))};
+    auto & a = grid[k];
+    a.x += p.x;
+    a.y += p.y;
+    a.z += p.z;
+    ++a.count;
+    if (std::isfinite(p.intensity)) {
+      a.inten_sum += static_cast<double>(p.intensity);
+      ++a.inten_count;
+    }
+  }
+  filtered->reserve(grid.size());
+  for (const auto & kv : grid) {
+    const auto & a = kv.second;
+    pcl::PointXYZI pt;
+    pt.x = static_cast<float>(a.x / static_cast<double>(a.count));
+    pt.y = static_cast<float>(a.y / static_cast<double>(a.count));
+    pt.z = static_cast<float>(a.z / static_cast<double>(a.count));
+    pt.intensity = a.inten_count > 0 ?
+      static_cast<float>(a.inten_sum / static_cast<double>(a.inten_count)) :
+      std::numeric_limits<float>::quiet_NaN();
+    filtered->push_back(pt);
+  }
   return filtered;
 }
 
@@ -316,6 +419,28 @@ public:
       "lio_plane_max_normal_variance", lio_config.plane_max_normal_variance);
     lio_config.plane_max_leverage = declare_parameter(
       "lio_plane_max_leverage", lio_config.plane_max_leverage);
+    lio_config.enable_complementary_intensity = declare_parameter(
+      "lio_enable_complementary_intensity", lio_config.enable_complementary_intensity);
+    lio_config.intensity_highpass_cell_size = declare_parameter(
+      "lio_intensity_highpass_cell_size", lio_config.intensity_highpass_cell_size);
+    lio_config.intensity_sigma = declare_parameter(
+      "lio_intensity_sigma", lio_config.intensity_sigma);
+    lio_config.intensity_min_r2 = declare_parameter(
+      "lio_intensity_min_r2", lio_config.intensity_min_r2);
+    lio_config.intensity_min_grad = declare_parameter(
+      "lio_intensity_min_grad", lio_config.intensity_min_grad);
+    lio_config.intensity_max_grad = declare_parameter(
+      "lio_intensity_max_grad", lio_config.intensity_max_grad);
+    lio_config.intensity_max_residual = declare_parameter(
+      "lio_intensity_max_residual", lio_config.intensity_max_residual);
+    lio_config.intensity_comp_thresh = declare_parameter(
+      "lio_intensity_comp_thresh", lio_config.intensity_comp_thresh);
+    lio_config.intensity_weight_scale = declare_parameter(
+      "lio_intensity_weight_scale", lio_config.intensity_weight_scale);
+    lio_config.intensity_max_stiffness_ratio = declare_parameter(
+      "lio_intensity_max_stiffness_ratio", lio_config.intensity_max_stiffness_ratio);
+    lio_enable_complementary_intensity_ = lio_config.enable_complementary_intensity;
+    lio_intensity_highpass_cell_size_ = lio_config.intensity_highpass_cell_size;
     redeskew_keyframes_ = declare_parameter("lio_redeskew_keyframes", false);
     lio_ = std::make_unique<my_nav2_frontend::LioFilter>(lio_config);
     matcher_ = std::make_unique<my_nav2_frontend::PlaneMatcher>(lio_config);
@@ -352,10 +477,12 @@ public:
 
     RCLCPP_INFO(
       get_logger(),
-      "IESKF frontend listening to %s and %s (init_samples=%d, mode=%s, deskew=%s, nav_odom=%s)",
+      "IESKF frontend listening to %s and %s (init_samples=%d, mode=%s, deskew=%s, "
+      "comp_intensity=%s, nav_odom=%s)",
       points_topic.c_str(), imu_topic.c_str(), lio_init_samples_,
       lio_moving_initialization_ ? "moving" : "stationary",
       deskew_points_ ? "true" : "false",
+      lio_enable_complementary_intensity_ ? "enabled" : "disabled",
       publish_navigation_odom_ ? "enabled" : "disabled");
   }
 
@@ -363,7 +490,7 @@ private:
   struct PreparedScan
   {
     sensor_msgs::msg::PointCloud2::SharedPtr message;
-    pcl::PointCloud<pcl::PointXYZ>::Ptr cloud;
+    CloudI::Ptr cloud;
     std::vector<double> times;
     int64_t begin_ns;
     int64_t end_ns;
@@ -385,8 +512,9 @@ private:
     dynamic_clusters_stamp_ = rclcpp::Time(msg->header.stamp);
   }
 
-  pcl::PointCloud<pcl::PointXYZ>::Ptr stripDynamicPoints(
-    const pcl::PointCloud<pcl::PointXYZ>::Ptr & input,
+  template<typename PointT>
+  std::shared_ptr<pcl::PointCloud<PointT>> stripDynamicPoints(
+    const std::shared_ptr<pcl::PointCloud<PointT>> & input,
     const Eigen::Isometry3d & sensor_pose,
     double base_z,
     const rclcpp::Time & stamp)
@@ -404,7 +532,7 @@ private:
       }
       clusters = dynamic_clusters_;
     }
-    auto filtered = std::make_shared<pcl::PointCloud<pcl::PointXYZ>>();
+    auto filtered = std::make_shared<pcl::PointCloud<PointT>>();
     filtered->reserve(input->size());
     const double min_dyn_z = base_z + 0.04;
     for (const auto & pt : *input) {
@@ -459,7 +587,7 @@ private:
     drainClouds();
   }
 
-  bool deskewCloud(const PreparedScan & scan, pcl::PointCloud<pcl::PointXYZ> & cloud)
+  bool deskewCloud(const PreparedScan & scan, CloudI & cloud)
   {
     if (scan.times.empty()) {return true;}
     const auto [first, last] = std::minmax_element(scan.times.begin(), scan.times.end());
@@ -586,7 +714,7 @@ private:
     if (deskew_points_ && !scan.times.empty()) {
       // Preserve raw coordinates only when the posterior refresh might use them.
       if (redeskew_keyframes_) {
-        cloud = std::make_shared<pcl::PointCloud<pcl::PointXYZ>>(*cloud);
+        cloud = std::make_shared<CloudI>(*cloud);
       }
       if (!deskewCloud(scan, *cloud)) {
         RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
@@ -595,10 +723,21 @@ private:
       }
     }
 
-    using Cloud = pcl::PointCloud<pcl::PointXYZ>;
-    const auto extractClouds = [&](const Cloud::Ptr & input) {
-        auto registration = std::make_shared<Cloud>();
-        auto mapping = mapping_pub_ ? std::make_shared<Cloud>() : nullptr;
+    using MappingCloud = pcl::PointCloud<pcl::PointXYZ>;
+    struct ExtractedClouds
+    {
+      CloudI::Ptr registration;
+      MappingCloud::Ptr mapping;
+      bool has_intensity{false};
+    };
+    const auto extractClouds = [&](const CloudI::Ptr & input) {
+        bool has_intensity = false;
+        if (lio_enable_complementary_intensity_) {
+          has_intensity = my_nav2_frontend::applySmoothHighPassIntensity(
+            *input, lio_intensity_highpass_cell_size_);
+        }
+        auto registration = std::make_shared<CloudI>();
+        auto mapping = mapping_pub_ ? std::make_shared<MappingCloud>() : nullptr;
         registration->reserve(input->size());
         const double max_reg_r2 = max_registration_range_ * max_registration_range_;
         const double max_map_r2 = max_mapping_range_ * max_mapping_range_;
@@ -607,17 +746,21 @@ private:
             static_cast<double>(point.y) * point.y + static_cast<double>(point.z) * point.z;
           const Eigen::Vector3d base = base_to_lidar_ *
             Eigen::Vector3d(point.x, point.y, point.z);
-          if (mapping && r2 <= max_map_r2) {mapping->push_back(point);}
+          if (mapping && r2 <= max_map_r2) {
+            mapping->push_back(pcl::PointXYZ(point.x, point.y, point.z));
+          }
           if (r2 > max_reg_r2 || base.z() < min_registration_height_) {continue;}
           registration->push_back(point);
         }
         if (registration->size() >= 50) {
           registration = downsample(registration, voxel_leaf_);
         }
-        return std::make_pair(registration, mapping);
+        return ExtractedClouds{registration, mapping, has_intensity};
       };
-    auto [registration_cloud, mapping_cloud] = extractClouds(cloud);
-    cloud = registration_cloud;
+    auto extracted = extractClouds(cloud);
+    cloud = extracted.registration;
+    auto mapping_cloud = extracted.mapping;
+    bool has_intensity = extracted.has_intensity;
     if (cloud->size() < 50) {return;}
 
     if (!have_previous_) {
@@ -638,7 +781,7 @@ private:
         lio_->state().bg.norm(), tilt_deg);
       have_previous_ = true;
       previous_stamp_ = stamp;
-      if (submap_->addIfNeeded(cloud, accumulated_, stamp.nanoseconds())) {
+      if (submap_->addIfNeeded(cloud, accumulated_, stamp.nanoseconds(), has_intensity)) {
         publishMappingKeyframe(mapping_cloud, msg->header.stamp);
       }
       submap_->target(accumulated_.translation());
@@ -654,7 +797,7 @@ private:
     const auto source = stripDynamicPoints(
       cloud, sensor_guess,
       (sensor_guess * base_to_lidar_.inverse()).translation().z(), stamp);
-    if (!matcher_->correct(*lio_, *source, target, imu_lidar)) {
+    if (!matcher_->correct(*lio_, *source, target, imu_lidar, has_intensity)) {
       RCLCPP_WARN(get_logger(), "IESKF rejected plane update (%d constraints)",
         lio_->lastPlanes().count);
       return;
@@ -701,12 +844,13 @@ private:
     if (redeskew_keyframes_ && deskew_points_ && !scan.times.empty() &&
       submap_->needsKeyframe(candidate, stamp.nanoseconds()))
     {
-      auto refined = std::make_shared<Cloud>(*scan.cloud);
+      auto refined = std::make_shared<CloudI>(*scan.cloud);
       if (deskewCloud(scan, *refined)) {
-        auto [refined_reg, refined_map] = extractClouds(refined);
-        if (refined_reg->size() >= 50) {
-          cloud = refined_reg;
-          mapping_cloud = refined_map;
+        auto refined_extracted = extractClouds(refined);
+        if (refined_extracted.registration->size() >= 50) {
+          cloud = refined_extracted.registration;
+          mapping_cloud = refined_extracted.mapping;
+          has_intensity = refined_extracted.has_intensity;
           RCLCPP_INFO_ONCE(get_logger(), "IESKF keyframes refreshed using posterior IMU state");
         }
       }
@@ -717,10 +861,12 @@ private:
         stamp.seconds(), dt);
     }
     const auto & planes = lio_->lastPlanes();
+    const auto & photo = lio_->lastPhoto();
     const auto & state = lio_->state();
     RCLCPP_INFO_THROTTLE(get_logger(), *get_clock(), 2000,
-      "IESKF planes=%d rms=%.4f m speed=%.3f m/s |bg|=%.5f rad/s |ba|=%.4f m/s^2",
-      planes.count, std::sqrt(planes.squared_error / planes.count), state.velocity.norm(),
+      "IESKF planes=%d photo=%d geom_r=%.3f rms=%.4f m speed=%.3f m/s |bg|=%.5f rad/s |ba|=%.4f m/s^2",
+      planes.count, photo.count, lio_->lastGeomRatio(),
+      std::sqrt(planes.squared_error / planes.count), state.velocity.norm(),
       state.bg.norm(), state.ba.norm());
 
     accumulated_ = candidate;
@@ -729,7 +875,8 @@ private:
     const double base_z = publish_navigation_odom_ ?
       (world_to_odom_ * accumulated_ * base_to_lidar_.inverse()).translation().z() : 0.0;
     auto static_cloud = stripDynamicPoints(cloud, sensor_pose, base_z, stamp);
-    const bool is_keyframe = submap_->addIfNeeded(static_cloud, accumulated_, stamp.nanoseconds());
+    const bool is_keyframe = submap_->addIfNeeded(
+      static_cloud, accumulated_, stamp.nanoseconds(), has_intensity);
     // Allow a stationary robot to verify a fix or accept a new initial pose.
     // Supplemental observations never enter the local map or the mapping archive.
     if (is_keyframe || (localization_pub_ && localization_pub_->get_subscription_count() &&
@@ -773,12 +920,15 @@ private:
     }
     if (changed) {
       const auto target = submap_->target(accumulated_.translation());
-      pcl::PointCloud<pcl::PointXYZ> visible;
+      CloudI visible;
       if (publish_navigation_odom_) {
         // 初始雷达系 -> 重力调平的底盘原点 odom 系；与导航 odom 原点一致，不额外发布 TF。
         pcl::transformPointCloud(*target, visible, world_to_odom_.matrix().cast<float>());
       } else {
         visible = *target;
+      }
+      for (auto & p : visible) {
+        if (!std::isfinite(p.intensity)) {p.intensity = 0.0f;}
       }
       pcl::toROSMsg(visible, submap_message_);
       submap_message_.header.frame_id = publish_navigation_odom_ ? odom_frame_ : "lidar_odom";
@@ -864,6 +1014,8 @@ private:
   int64_t imu_time_offset_ns_{0};
   int lio_init_samples_{150};
   bool lio_moving_initialization_{false};
+  bool lio_enable_complementary_intensity_{true};
+  double lio_intensity_highpass_cell_size_{0.75};
   bool deskew_points_{true};
   bool redeskew_keyframes_{false};
   double max_registration_range_{60.0};

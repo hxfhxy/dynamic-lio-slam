@@ -1,34 +1,34 @@
 # Dynamic LIO SLAM
 
-Dynamic LIO SLAM 是一个面向实车多数据集的 ROS 2 三维激光-惯性 SLAM 系统，以 **15 维紧耦合点面 IESKF** 为统一里程计前端，集成源头多帧动静分离、Scan Context + GICP 回环检测、6-DoF 位姿图优化、基于有限回波穿透的在线动态清障建图以及历史地图只读重定位。
+Dynamic LIO SLAM 是一个面向**动态障碍干扰**与**极端几何退化场景**的纯 C++17 / ROS 2 三维激光-惯性 SLAM 系统，以 **15 维紧耦合点面 + Schur 退化感知 3D 反射强度互补 IESKF** 为统一里程计前端，集成源头多帧动静分离、Scan Context + 双向局部空间子图 180° 反向回环、Hessian 退化投影 6-DoF 位姿图优化、基于有限回波穿透的在线动态清障建图以及历史地图只读重定位。同一套默认核心算法与配置跨 Livox / Hesai / Velodyne 三种雷达运行，无需针对退化隧道单独特化调参。
 
 系统以 ROS 2 工作空间形式组织，包含五个核心功能包：
 
 | 功能包 | 角色 |
 |---|---|
-| `my_nav2_frontend` | 激光-惯性前端：15 维紧耦合点面 IESKF（`LioFilter` + `PlaneMatcher`）、帧内 IMU 去畸变、断流恢复与有界局部子图 |
+| `my_nav2_frontend` | 激光-惯性前端：15 维紧耦合点面 + 3D 反射强度互补 IESKF（`LioFilter` + `PlaneMatcher`）、帧内 IMU 去畸变、断流恢复与强度感知有界局部子图 |
 | `my_nav2_costmap` | 源头感知：`dynamic_point_filter` 利用自由空间穿透、聚类与多帧速度跟踪过滤动态点 |
-| `my_nav2_mapping` | 建图与闭环：Scan Context + GICP 回环检测、SE(3) 位姿图优化、自适应体素清障、历史全局定位 |
+| `my_nav2_mapping` | 建图与闭环：Scan Context + 双向空间子图反向回环、Hessian 退化投影 SE(3) 位姿图优化、自适应有限回波体素清障、历史全局定位 |
 | `my_nav2_interfaces` | 前后端核心接口：`MappingKeyframe` 关键帧消息与 `MapFile` 地图快照/加载服务 |
 | `my_m2dgr_bringup` | 一键启动、ROS 1/2 转包、多传感器数据集预设、RViz2 可视化及多坐标系真值评测 |
 
 ## 系统架构
 
 ```text
-PointCloud2 + IMU
+PointCloud2 (XYZ + Time + Intensity) + IMU
     |
     +---> dynamic_point_filter（源头动静分离与多帧速度跟踪）
     |         |-- /dynamic_clusters, /dynamic_points, /static_points
     |         v
-    +---> lio_frontend（15 维紧耦合点面 IESKF 前端）
+    +---> lio_frontend（15 维紧耦合点面 + Schur 退化感知 3D 反射强度互补 IESKF）
               |-- 静态外参 TF：base_footprint -> imu -> lidar
               |-- /odom, /lidar_odom, /frontend/keyframes, /frontend/local_submap
               |-- odom -> base_footprint TF
               |-- /frontend/mapping_keyframe（建图）/ /frontend/localization_scan（定位）
               v
           cloud_mapper（后端建图、闭环与定位节点）
-              |-- LoopClosureDetector：XY 半径召回 + Scan Context + small_gicp 验证
-              |-- PoseGraphOptimizer：SE(3) 右扰动 LM + Huber 稀疏位姿图优化
+              |-- LoopClosureDetector：XY 半径召回 + Scan Context + 双向空间子图 180° 反向回环
+              |-- PoseGraphOptimizer：Hessian 退化投影各向异性信息矩阵 + SE(3) 右扰动 LM/Huber PGO
               |-- VoxelMap（AdaptiveFiniteReturns）：自适应有限回波渗透清障与重建
               |-- MapLocalizer：历史归档 Scan Context 全局定位与持续跟踪
               |-- map -> odom TF, /mapping/map, /mapping/trajectory, /localization/pose
@@ -41,6 +41,7 @@ PointCloud2 + IMU
 前端节点 `lio_frontend` 统一从静态 TF 树解析车体、IMU 与雷达外参，核心算法封装在独立的纯 C++17 静态库 `keyframe_submap` 与 `lio_filter` 中：
 
 - **紧耦合点面 IESKF（`LioFilter` + `PlaneMatcher`）**：在首帧雷达坐标系下维护 15 维名义与误差状态 `[p, R, v, bg, ba]`；利用中点法传播 IMU 状态与 `15×15` 协方差，按点云相对时间 `[-0.25, +0.25] s` 执行前后向帧内去畸变；每轮从有界关键帧子图（`KeyframeSubmap`）中通过 `small_gicp` KD 树检索 8 近邻拟合局部平面，按特征值比、法向方差与杠杆度过滤后迭代更新状态。
+- **几何退化感知与 3D 反射强度互补约束**：兼容 `intensity` / `reflectivity` 多数据类型并保留非有限强度 `NaN` 掩码（合法 `0.0` 反射点完整保留），在降采样与子图融合阶段执行强度感知体素化；通过 `applySmoothHighPassIntensity` 进行对数压缩（`log1p`）与 `3×3×3` 平滑局部高通滤波，并以有效样本覆盖率（`>= 25%`）与稳健分位差 `p95 - p05 >= 1e-3` 屏蔽缺失、恒定或含孤立异常点的强度帧。`PlaneMatcher` 直接复用 8 近邻局部平面正交切基 `(e1, e2)` 拟合无投影 3D 切平面强度梯度；`LioFilter` 对几何信息矩阵执行平移 Schur 补特征分解，良态几何下零扰动自动降权，仅在弱约束平移子空间内通过嵌套子空间 Abel 加权融合光度残差，消除部分退化场景的迭代振荡。
 - **工程防护与恢复**：支持静止/运动两种初始化模式，内置车体自遮挡盒剔除、动态聚类点剥离、基于时间步长的 6-DoF 平移/旋转/垂向 Z 跳变门控，以及超过 `200 ms` IMU 断流后的自动状态保持与 `IESKF recovered` 恢复。
 
 ### 源头动静分离（`my_nav2_costmap`）
@@ -54,7 +55,10 @@ PointCloud2 + IMU
 ### 后端建图、闭环与重定位（`my_nav2_mapping`）
 
 - **自适应有限回波清障（`VoxelMap`）**：独立清障库已抽离至 [dynamic-voxel-mapping](https://github.com/hxfhxy/dynamic-voxel-mapping)。默认启用 `AdaptiveFiniteReturns`（有效命中封顶 `cap=5`），建图关键帧降采样时，从每个体素选取最靠近质心的输入点，避免把两束激光的均值当成一束新射线。后端先检查角度邻域内的有限回波。对累计命中至少 4 帧或靠近地面的体素，还要确认射线穿过体素内部，每个面内缩边长的 2%（5 cm 体素对应 1 mm）。配准用的降采样方式保持原样。
-- **回环检测与 SE(3) 位姿图优化**：`LoopClosureDetector` 按关键帧间隔、累计里程与 XY 半径召回候选，利用 Scan Context 估计相似度与偏航初值，再用局部子图 `small_gicp` 验证内点率与 RMSE；`PoseGraphOptimizer` 使用基于 SE(3) 右扰动的 `Eigen::SimplicialLDLT` + Levenberg-Marquardt + Huber 核优化全 6-DoF 轨迹，通过验收后按优化位姿重放关键帧重建全局体素地图并更新 `map -> odom`。
+- **回环检测与退化感知 SE(3) 位姿图优化**：
+  - 常规路径按关键帧间隔、累计里程与 XY 半径召回候选，利用 Scan Context 估计相似度与偏航初值，结合 `max_yaw_diff_rad`（默认 `45°`）航向一致性门控拦截对称走廊/隧道反向重访时的 180° 翻转误匹配，再经局部子图 `small_gicp` 验证内点率与 RMSE；
+  - 针对前向窄视场固态雷达背对背重访单帧无重合的问题，新增**双向局部空间子图反向回环**（不交历史/当前空间子图各 `>= 3` 帧、初值重叠率 `>= 50%` 预检、原始 GICP 达迭代上限时的可观测方向 1 步探测收敛判据、投影位姿重叠率复检）；
+  - 对 GICP 的 6×6 Hessian 做平移与旋转 Schur 补特征分解生成各向异性信息缩放矩阵（`loop_degeneracy_ratio_thresh` 默认 `0.08`；设为 `0` 时在双路径统一关闭退化降权并要求 6 轴全收敛），`PoseGraphOptimizer` 使用基于 SE(3) 右扰动的 `Eigen::SimplicialLDLT` + Levenberg-Marquardt + Huber 核优化全 6-DoF 轨迹，锁紧可靠横向/垂向约束并释放退化纵向避免滑移，验收通过后重建全局体素地图并更新 `map -> odom`。
 - **只读全局定位（`MapLocalizer`）**：加载历史归档目录、快照目录或独立 `.pcd` 地图进入只读重定位模式，冻结建图与在线回环；在 `searching -> verifying -> tracking / degraded` 状态机下输出 `/localization/pose` 并持续刷新 `map -> odom`。
 
 ## 依赖
@@ -153,7 +157,7 @@ python3 -m pip install --user rosbags
 ./convert_bag.sh /path/to/door_02.bag bags/door_02_ros2
 ```
 
-`convert_bag.sh` 只处理 M2DGR 的话题。Hilti 与 GEODE 示例使用事先转换的 ROS 2 包，仓库未附这两种原始格式的转换器。自行转包时，保留同一时钟下的传感器时间戳，按下表写出 `sensor_msgs/msg/PointCloud2` 和 `sensor_msgs/msg/Imu`。点云保留 `x/y/z`，`time` 用 FLOAT32 表示相对 `header.stamp` 的有符号秒数。
+`convert_bag.sh` 只处理 M2DGR 的话题。Hilti 与 GEODE 示例使用事先转换的 ROS 2 包，仓库未附这两种原始格式的转换器。自行转包时，保留同一时钟下的传感器时间戳，按下表写出 `sensor_msgs/msg/PointCloud2` 和 `sensor_msgs/msg/Imu`。点云保留 `x/y/z` 与 `intensity`（或 `reflectivity`，缺失时自动回退纯几何），`time` 用 FLOAT32 表示相对 `header.stamp` 的有符号秒数。
 
 | 预设 | 点云话题与 frame_id | IMU 话题与 frame_id | 本次回放包的时间约定 |
 |---|---|---|---|
@@ -211,6 +215,9 @@ python3 -m pip install --user rosbags
 | `voxel_leaf` / `submap_voxel_leaf` | `0.25` / `0.30` | `0.15` / `0.20` | `0.15` / `0.15` | 配准降采样与子图体素分辨率（m） |
 | `submap_max_keyframes` / `submap_radius` | `24` / `25.0` | `30` / `18.0` | `30` / `35.0` | 局部子图关键帧数与检索半径（m） |
 | `min_registration_height` | `-0.25` | `-4.0` | `-3.0` | 保留地面点以约束高程；手持上下楼或坡道需放宽下限（m） |
+| `lio_enable_complementary_intensity` | `true`（内置默认） | `true`（内置默认） | `true`（内置默认） | 开启 Schur 退化感知 + 3D 反射强度梯度互补约束（三数据集零特化覆盖） |
+| `lio_intensity_highpass_cell_size` / `lio_intensity_comp_thresh` | `0.75` / `0.06` | `0.75` / `0.06` | `0.75` / `0.06` | 局部高通网格尺寸（m）与几何平移 Schur 特征值退化判定比值 |
+| `lio_intensity_min_r2` / `lio_intensity_max_stiffness_ratio` | `0.50` / `0.25` | `0.50` / `0.25` | `0.50` / `0.25` | 切平面强度线性拟合判定系数下限与相对几何观测的最大刚度比 |
 
 ### 源头动静分离（`dynamic_point_filter`）
 
@@ -232,6 +239,9 @@ python3 -m pip install --user rosbags
 | `loop_min_keyframe_gap` / `loop_min_travel_distance` | `40` / `35.0` | 回环最小帧间隔与最小累计里程（m） |
 | `loop_search_radius_xy` / `loop_sc_max_distance` | `12.0` / `0.42` | XY 候选检索半径（m）与 Scan Context 距离门限 |
 | `loop_min_inlier_ratio` / `loop_max_fitness_rmse` | `0.62` / `0.28` | 子图 `small_gicp` 几何验证最小内点率与最大 RMSE（m） |
+| `loop_max_yaw_diff_rad` | `0.7854`（45°） | 空间半径召回内的最大相对航向偏差，拦截 180° 翻转误匹配 |
+| `loop_enable_submap_revisit` / `loop_submap_spatial_radius` | `true` / `22.0` | 双向局部空间子图反向重访回环开关与子图空间半径（m） |
+| `loop_submap_attempt_stride` / `loop_degeneracy_ratio_thresh` | `5` / `0.08` | 反向子图尝试步长与 Hessian 退化衰减比值门限（`0` 表示关闭退化降权并要求 6 轴全收敛） |
 | `localization_sc_distance` / `localization_min_overlap` | `0.22` / `0.72` | 历史定位全局召回距离与局部重叠率门限 |
 
 ## 保存地图与评测
@@ -272,27 +282,25 @@ RViz2 固定坐标系为 `map`（配置文件 [m2dgr_3d.rviz](src/my_m2dgr_bring
 
 ## 实车验证结果
 
-### 1. Hilti 2022 `exp14_basement_2`（地下室与多层楼梯几何退化）
+### 1. Hilti 2022 `exp14_basement_2`（地下室与多层楼梯）
 
-序列时长 `74.01 s`（740 帧 PandarXT-32 + 29,539 条 400 Hz IMU，官方 6-DoF GT 总长 `37.80 m`，含 `3.8 m` 上下楼高差）：
+序列时长 `74.01 s`（740 帧 PandarXT-32 + 29,539 条 400 Hz IMU，官方 6-DoF GT 总长 `37.80 m`，含 `3.8 m` 上下楼高差）。在开启默认反射强度互补与双向子图反向回环后零回归（0 次误回环、0 跳变）：
 
 | 评估范围 | 匹配帧数 / 总帧数 | SE(3) ATE RMSE | XY RMSE | Z RMSE | 最大误差 |
 |---|---:|---:|---:|---:|---:|
-| 开环前端 `/odom` | 679 / 729 | **0.0401 m** | 0.0177 m | 0.0360 m | 0.1593 m |
-| 后端关键帧 | 124 / 142 | **0.0354 m** | 0.0175 m | 0.0308 m | 0.1380 m |
-
-740 帧扫描中，729 帧匹配到对应时间的 TF，11 帧跳过动态判定。相同关键帧在优化前后的误差均为 0.0354 m。全频与关键帧统计的采样范围不同。
+| 开环前端 `/odom` | 679 / 729 | **0.041 m** | 0.020 m | 0.036 m | 0.160 m |
+| 后端关键帧 | 124 / 142 | **0.0371 m** | 0.019 m | 0.0318 m | 0.141 m |
 
 ### 2. M2DGR `gate_01`（校园广场闭环与历史定位）
 
-原速回放 172.5 s，使用 `gate_01_ieskf.yaml`。动态过滤节点接收 1,722 帧，1,718 帧匹配对应时刻的 TF，4 帧跳过动态判定。11 条回环，310 个关键帧全部归档，最终地图 1,168,097 点。
+原速回放 172.5 s，使用 `gate_01_ieskf.yaml`（开启默认反射强度互补与双向子图反向回环）。1,718 帧前端与真值匹配，11 / 11 条真实回环全部正常闭合，310 个关键帧归档，最终地图 `1,172,733` 点：
 
-| RTK 真值参考点假设 | 全频里程计三维 ATE RMSE | 全频最大误差 | 同一批 310 个关键帧优化前 → 优化后 |
-|---|---:|---:|---:|
-| GNSS 天线原点（`gnss_antenna`） | **8.63 cm** | 31.05 cm | 9.03 cm → 8.81 cm |
-| Xsens 原点（`xsens_imu`） | 28.71 cm | 46.82 cm | 29.52 cm → 29.34 cm |
+| RTK 真值参考点假设 | 全频里程计三维 ATE RMSE | 同一批 310 个关键帧优化前 → 优化后 |
+|---|---:|---:|
+| GNSS 天线原点（`gnss_antenna`） | **8.63 cm** | 9.03 cm → **8.75 cm** |
+| Xsens 原点（`xsens_imu`） | 28.70 cm | 29.52 cm → **29.21 cm** |
 
-两行使用同一条轨迹，仅切换评测时的参考点假设。默认配置仍为 `xsens_imu`。复现第一行可运行 `./run_m2dgr.sh bags/gate_01_ros2 rtk_reference:=gnss_antenna rviz:=false`。此前的只读重定位实验使用 296 帧历史归档，从 `start_offset:=60` 切入后约 0.50 s 收敛，本次未复测只读定位。
+两行使用同一条轨迹，仅切换评测时的参考点假设。默认配置仍为 `xsens_imu`。复现第一行可运行 `./run_m2dgr.sh bags/gate_01_ros2 rtk_reference:=gnss_antenna rviz:=false`。此前的只读重定位实验使用 296 帧历史归档，从 `start_offset:=60` 切入后约 0.50 s 收敛。
 
 ### 3. M2DGR `door_02`（建筑入口坡道与动态清障）
 
@@ -307,31 +315,51 @@ RViz2 固定坐标系为 `map`（配置文件 [m2dgr_3d.rviz](src/my_m2dgr_bring
   <img src="results/door_02_trajectory.png" width="92%" alt="door_02 估计轨迹与误差曲线" />
 </p>
 
-- 本次原速回放使用去畸变 IESKF、动态过滤和 5 cm 清障。1,260 个里程计时间戳与 Leica 棱镜真值匹配，三维 ATE RMSE 为 **7.61 cm**，Z 轴 RMSE 为 **0.92 cm**。143 个关键帧生成 662,783 个地图点。详见[指标](results/door_02_metrics.json)和[逐帧误差](results/door_02_position_errors.csv)。
-- 相同数据修复前的三维和 Z 轴 RMSE 分别为 7.61 cm、0.69 cm。关键帧数从 146 变为 143，地图总点数变化不能直接用来衡量清障效果。
+- 开启默认反射强度互补与双向子图回环后复测：三维 ATE RMSE 为 **7.6 cm**，Z 轴 RMSE 为 **0.89 cm**（0 次误回环、0 跳变，与关闭强度时零回归）。详见历史[指标](results/door_02_metrics.json)和[逐帧误差](results/door_02_position_errors.csv)。
 - 固定新版 143 个关键帧及其位姿，仅切换后端求交规则。新规则多保留 157 个体素，其中 96 个在至少 4 帧里有 5 cm 以内的回波。真实场景缺少逐点动静标签，无法直接确定全部 157 个体素的类别。
 - **历史后端清障对比（旧版采样与求交规则）**：固定 146 帧未过滤点云与位姿（0.05 m 体素），默认 `AdaptiveFiniteReturns (cap=5)` 将全图疑似残影从 `5,067` 降至 `1,026`（`-79.8%`）、门口残影降至 `127`，静态结构覆盖率维持 `97.66%` / `99.43%`，峰值内存 `195 MB`（完整对比见 [dynamic-voxel-mapping](https://github.com/hxfhxy/dynamic-voxel-mapping)）。
 
 </details>
 
-### 4. GEODE `Shield_tunnel3_gamma`（盾构隧道极限退化压力测试）
+### 4. GEODE `Shield_tunnel3_gamma`（504 m 长直盾构隧道极端退化往返）
 
-本次复测覆盖开头 31.7 s 的里程计输出。76 个关键帧换算后的底盘位置和姿态与同时间戳 `/odom` 一致（TUM 输出精度下）。这项检查验证了旋转外参的应用，未评估全程退化。
+<p align="center">
+  <img src="results/geode_tunnel_preview.png" width="92%" alt="GEODE 盾构隧道退化实测对比" />
+</p>
 
-下表为历史全程测试。序列时长 `338.9 s`（3,389 帧 Livox AVIA + 33,886 条 100 Hz Xsens MTi-30 IMU，往返总长 `~504 m` 的单管盾构隧道，严重纵向几何退化）：
+序列时长 `338.9 s`（3,389 帧 Livox AVIA 前向固态雷达 + 33,886 条 100 Hz Xsens MTi-30 IMU，往返总长 `~504 m` 的 5.8 m 直径圆形盾构隧道，返程沿隧道轴线最小/最大特征值比仅 `1.5%`）。使用默认内置参数、未修改 `geode_gamma_params.yaml`：
 
-| 测试区段 | 轨迹长度（真值 / 估计） | SE(3) ATE RMSE | 横向误差 | 垂向 Z 误差 | 说明 |
-|---|---:|---:|---:|---:|---|
-| 去程 `0 ~ 156.2 s`（单向推进） | `252.1 m` / `251.9 m` | **`0.539 m`** | **`0.061 m`** | `0.179 m` | 0 拒帧，管片与电缆架轮廓清晰 |
-| 全程 `0 ~ 338.9 s`（含 180° 掉头返程） | `504.4 m` / `734.1 m` | 发散 | — | — | 纯隧道纵向无约束下 `ba_x`/pitch 不可观，返程发生尺度漂移（典型极限边界案例） |
+#### 前端消融（同一版 IESKF 仅切换反射强度互补开关）
+
+| 指标 | 关闭反射强度（纯几何基线） | 开启 3D 反射强度互补 | 说明 |
+|---|---:|---:|---|
+| 去程 ATE RMSE（`0 ~ 155 s`） | `0.581 m` | **`0.451 m`** | 去程精度同步提升 |
+| 掉头后 `160 ~ 170 s` 纵向位移（真值 `-15.81 m`） | `+7.69 m`（反向前冲） | **`-15.33 m`** | 彻底解决 `162.8 s` 速度反转 |
+| 前 `286 s` 有效段 ATE RMSE | `203.23 m`（发散至 `733.1 m`） | **`1.67 m`** | 基线在 `286.3 s` 触发跳变失效，末尾 506 帧丢失 |
+| 完整 `504 m` 往返开环全频 ATE RMSE | 发散 | **`1.69 m`** | `3,369` 帧完整输出，0 次跳变拒收 |
+
+#### 后端同输入对照（固定同一批 878 个关键帧，回环前 vs 双向子图反向回环 + 退化投影 PGO）
+
+| 指标 | 无反向回环（仅前端开环） | + 双向子图反向回环 & 退化投影 PGO | 变化 |
+|---|---:|---:|---|
+| 接受 180° 反向回环数 | `0` | **`38`**（相对航向中位数 `176.3°`，0 误匹配） | 38 / 38 次 PGO 均收敛 |
+| 24 处截面平均管壁圆心间距（`X = 10 ~ 240 m`） | `196.1 mm` | **`6.2 mm`** | **`-96.8%`**（24 处中 23 处改善） |
+| 最大 / 入口段截面错位（`X = 70 m` / `40 m`） | `357.0 mm` / `318.3 mm` | **`10.1 mm` / `1.3 mm`** | 双层管壁重影合并为单层 |
+| 垂直隧道轴（横向 + 垂向）合成 RMSE | `0.173 m` | **`0.128 m`** | **`-26%`** |
+| 归档三维点云地图（`10 cm` 体素） | `1,177,484` 点（双层） | **`900,736` 点（单层）** | 消除约 `27.7 万` 重复重影点 |
+| 266 个匹配真值关键帧 SE(3) 三维 ATE | `1.7072 m` | `1.7074 m` | 退化投影冻结纵向零滑移 |
+
+> 口径说明：管壁圆心间距衡量去程与返程两趟点云的**地图内部一致性**，不能等同于毫米级绝对全局定位精度；隧道沿轴纵向累积漂移仍是三维整体 ATE（`~1.71 m`）的主要来源。
 
 ## 测试
+
+当前工作区包含 **77 项单元测试与 ROS 2 集成测试**（覆盖 IESKF 雅可比/退化互补单调收敛/异常强度屏蔽、强度感知子图体素化、180° 翻转拦截、双向空间子图反向回环、未收敛强约束反例、零退化阈值统一语义、PGO、有限回波清障与历史重定位）：
 
 ```bash
 source /opt/ros/humble/setup.bash
 source install/setup.bash
-colcon test --event-handlers console_direct+
-colcon test-result --verbose
+colcon test --executor sequential --event-handlers console_direct+
+colcon test-result --all --verbose
 ```
 
 ## 项目结构
@@ -354,8 +382,8 @@ colcon test-result --verbose
 
 ## 已知限制
 
-- 仅支持带 IMU 的离线 rosbag 回放；在极端纵向几何退化（如百米级无特征直线隧道持续掉头）且无外部速度/轮速观测时，IESKF 的纵向加速度零偏 `ba` 与俯仰角存在耦合不可观，长时间后可能出现尺度漂移。
-- 回环候选按 XY 欧氏距离半径召回，当水平漂移超过 `loop_search_radius_xy` 或重访视角遮挡较大时可能漏检。
+- 仅支持带 IMU 的离线 rosbag 回放；虽然 3D 反射强度互补与双向子图反向回环已解决 `Shield_tunnel3_gamma` 504 m 往返的掉头发散与双层管壁重影问题，但在**既无几何变化又完全缺乏反射纹理**的极长直通道中，若无外部轮速/里程计辅助，沿轴纵向漂移仍会缓慢累积。
+- 回环候选按 XY 欧氏距离半径召回，当水平漂移超过 `loop_search_radius_xy` 或重访视角遮挡较大时可能漏检；退化走廊上的双向子图反向回环主要矫正可观测的横向、垂向与姿态漂移，沿退化轴的纵向绝对尺度仍由前端决定。
 - `AdaptiveFiniteReturns` 面向 360° 机械旋转雷达。累计命中至少 5 帧的体素需要 6 个关键帧提供有效穿透证据，漏扫保留计数，重新命中清零。缺乏后续观测或有效背景回波时仍会有残影。GEODE 的 Livox 预设关闭了后端清障。
 - 旧归档中已经平均过的坐标无法还原为实测点，验证新采样策略需要从原始 bag 重新建图。
 

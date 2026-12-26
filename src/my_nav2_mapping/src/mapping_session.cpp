@@ -190,16 +190,26 @@ std::optional<LoopClosureEvent> MappingSession::consumeLastLoopEvent()
   return ev;
 }
 
-Matrix6d MappingSession::loopInformation(double fitness_rmse, const PoseGraphOptions & options)
+Matrix6d MappingSession::loopInformation(
+  double fitness_rmse, const PoseGraphOptions & options,
+  const Eigen::Matrix3d & translation_scale, const Eigen::Matrix3d & rotation_scale)
 {
   const double sigma = std::clamp(fitness_rmse, 0.06, 0.25);
   Matrix6d info = Matrix6d::Zero();
-  info.diagonal().head<3>().setConstant(options.loop_translation_scale / (sigma * sigma));
+  const Eigen::Matrix3d ts = 0.5 * (translation_scale + translation_scale.transpose());
+  const Eigen::Matrix3d rs = 0.5 * (rotation_scale + rotation_scale.transpose());
+  info.topLeftCorner<3, 3>() = (options.loop_translation_scale / (sigma * sigma)) * ts;
   // Rotation vector in the local lidar frame. On gate_01 the local z axis
   // is approximately vertical. Keep the two tilt constraints independent.
-  info(3, 3) = info(4, 4) = 2000.0;
-  info(5, 5) = 2000.0 * options.loop_yaw_scale;
-  if (!info.allFinite() || info.diagonal().minCoeff() <= 0) {
+  const double yaw_info = 2000.0 * options.loop_yaw_scale;
+  if (!std::isfinite(options.loop_translation_scale) || options.loop_translation_scale <= 0.0 ||
+    !std::isfinite(options.loop_yaw_scale) || options.loop_yaw_scale <= 0.0)
+  {
+    throw std::invalid_argument("PGO loop information scales must be finite and positive");
+  }
+  const Eigen::Vector3d r_diag(std::sqrt(2000.0), std::sqrt(2000.0), std::sqrt(yaw_info));
+  info.bottomRightCorner<3, 3>() = r_diag.asDiagonal() * rs * r_diag.asDiagonal();
+  if (!info.allFinite() || info.diagonal().minCoeff() <= 0.0) {
     throw std::invalid_argument("PGO loop information scales must be finite and positive");
   }
   return info;
@@ -215,9 +225,14 @@ void MappingSession::optimizeAndRebuild(const LoopMatch & match)
     std::max(1.0, cumulative_distances_[match.to_id] - cumulative_distances_[match.from_id]);
   const Eigen::Isometry3d pred_to = keyframes_[match.from_id].pose * match.relative_pose;
   const Eigen::Vector3d innov = pred_to.translation() - keyframes_[match.to_id].pose.translation();
+  const double rot_innov = Eigen::AngleAxisd(
+    pred_to.rotation().transpose() * keyframes_[match.to_id].pose.rotation()).angle();
   const double max_xy_innov = std::max(8.0, 0.08 * loop_travel);
   const double max_z_innov = std::max(6.0, 0.06 * loop_travel);
-  if (innov.head<2>().norm() > max_xy_innov || std::abs(innov.z()) > max_z_innov) {
+  const double max_rot_innov = std::min(M_PI * 0.75, std::max(0.7854, 0.004 * loop_travel));
+  if (innov.head<2>().norm() > max_xy_innov || std::abs(innov.z()) > max_z_innov ||
+    std::abs(rot_innov) > max_rot_innov)
+  {
     return;
   }
 
@@ -245,14 +260,15 @@ void MappingSession::optimizeAndRebuild(const LoopMatch & match)
 
   for (const auto & lc : trial_loops) {
     edges.push_back(PoseGraphEdge{lc.from_id, lc.to_id, lc.relative_pose,
-      loopInformation(lc.fitness_rmse, pgo_options_), true});
+      loopInformation(lc.fitness_rmse, pgo_options_, lc.translation_info_scale,
+        lc.rotation_info_scale), true});
   }
 
   const auto pgo_res = PoseGraphOptimizer::optimize(poses, edges, pgo_options_);
   // 事务式提交门控：未收敛、修正超限或优化后回环残差过大时安全丢弃，绝不污染全局地图
   const Eigen::Isometry3d post_err =
     match.relative_pose.inverse() * poses[match.from_id].inverse() * poses[match.to_id];
-  const double post_trans_res = post_err.translation().norm();
+  const double post_trans_res = (match.translation_info_scale * post_err.translation()).norm();
   const double max_allowed_corr = std::max(12.0, 0.10 * loop_travel);
   if ((!pgo_res.converged && pgo_res.final_cost > pgo_res.initial_cost * 0.5) ||
     pgo_res.max_pose_correction_m > max_allowed_corr ||

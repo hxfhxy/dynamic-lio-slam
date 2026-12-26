@@ -54,6 +54,15 @@ struct LoopClosureConfig
   double min_inlier_ratio{0.62};
   double max_fitness_rmse{0.30};
   double max_tilt_rad{0.30};  // ~17 deg
+  // 空间半径召回内允许的最大相对航向偏差（rad），拒绝对称隧道/走廊反向重访产生的 180° 翻转误匹配
+  double max_yaw_diff_rad{0.7854};  // 45 deg
+
+  // 反向重访双侧空间子图回环与 GICP 退化方向自适应信息矩阵
+  bool enable_submap_revisit{true};
+  double submap_spatial_radius{22.0};
+  size_t submap_attempt_stride{5};
+  double submap_revisit_min_yaw_rad{1.5708};  // 90 deg
+  double degeneracy_ratio_thresh{0.08};
 };
 
 struct LoopMatch
@@ -65,6 +74,9 @@ struct LoopMatch
   double sc_distance{1.0};
   double inlier_ratio{0.0};
   double fitness_rmse{0.0};
+  // 在 to (source) 局部坐标系下的各向异性退化缩放矩阵（良态几何时为单位阵）
+  Eigen::Matrix3d translation_info_scale{Eigen::Matrix3d::Identity()};
+  Eigen::Matrix3d rotation_info_scale{Eigen::Matrix3d::Identity()};
 };
 
 // 计算点云（传感器系）的 Scan Context 极坐标描述子
@@ -105,13 +117,24 @@ public:
     size_t max_allowed_idx,
     const std::vector<Eigen::Isometry3d> & poses) const;
 
+  Cloud::Ptr buildSpatialSubmap(
+    size_t center_idx,
+    size_t min_allowed_idx,
+    size_t max_allowed_idx,
+    const std::vector<Eigen::Isometry3d> & poses,
+    double spatial_radius,
+    double leaf,
+    size_t * num_frames = nullptr) const;
+
   bool verifyWithGicp(
     const Cloud::Ptr & target_submap,
     const Cloud::Ptr & query_cloud,
     const Eigen::Isometry3d & init_guess,
     Eigen::Isometry3d & refined_pose,
     double & inlier_ratio,
-    double & fitness_rmse) const;
+    double & fitness_rmse,
+    Eigen::Matrix<double, 6, 6> * final_hessian = nullptr,
+    bool allow_degenerate_submap = false) const;
 
 private:
   LoopClosureConfig config_;
@@ -119,6 +142,8 @@ private:
   std::vector<Cloud::Ptr> cached_clouds_;
   size_t last_loop_idx_{0};
   bool has_detected_loop_{false};
+  size_t last_submap_attempt_idx_{0};
+  bool has_submap_attempt_{false};
 };
 
 }  // namespace my_nav2_mapping

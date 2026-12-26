@@ -83,7 +83,10 @@ public:
   const std::vector<LoopMatch> & loopClosures() const {return loop_closures_;}
   const Eigen::Isometry3d & mapFromOdom() const {return map_from_odom_;}
   std::optional<LoopClosureEvent> consumeLastLoopEvent();
-  static Matrix6d loopInformation(double fitness_rmse, const PoseGraphOptions & options);
+  static Matrix6d loopInformation(
+    double fitness_rmse, const PoseGraphOptions & options,
+    const Eigen::Matrix3d & translation_scale = Eigen::Matrix3d::Identity(),
+    const Eigen::Matrix3d & rotation_scale = Eigen::Matrix3d::Identity());
   // Reconstruct the display cloud from existing sensor poses without creating a session on disk.
   static Cloud::Ptr archiveCloud(const MapData & archive, size_t max_points, uint64_t min_points);
 

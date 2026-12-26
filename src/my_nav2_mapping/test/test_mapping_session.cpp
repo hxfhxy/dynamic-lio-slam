@@ -54,6 +54,13 @@ TEST_F(MappingTest, LoopInformationScalesOnlyRequestedAxesAndValidatesBeforeArch
   opt.loop_yaw_scale = 1.0;
   opt.loop_translation_scale = std::numeric_limits<double>::quiet_NaN();
   EXPECT_THROW(MappingSession::loopInformation(.1, opt), std::invalid_argument);
+  opt.loop_translation_scale = 1.0;
+  Eigen::Matrix3d aniso = Eigen::Matrix3d::Identity();
+  aniso(0, 0) = 1e-4;
+  const auto deg_info = MappingSession::loopInformation(0.2, opt, aniso, Eigen::Matrix3d::Identity());
+  EXPECT_NEAR(deg_info(0, 0), 25.0 * 1e-4, 1e-10);
+  EXPECT_NEAR(deg_info(1, 1), 25.0, 1e-10);
+  EXPECT_NEAR(deg_info(2, 2), 25.0, 1e-10);
 }
 
 TEST_F(MappingTest, KeepsFullThreeDimensionalPoseAndVoxelCentroids)
